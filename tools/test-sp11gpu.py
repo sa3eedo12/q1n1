@@ -332,6 +332,11 @@ class TestSP11GPU(unittest.TestCase):
         self.assertTrue(adopt['ready'])
         self.assertEqual(p.hfi_seen, [4, 3, 14, 10, 30])
         self.assertEqual(p.read32(S.SMMU_SMR_BASE + 4 * S.SMMU_RESERVED_SMR), 0x80000003)
+        # Regression check: UCHE_WRITE_THRU_BASE must be 0xE07 (not 0xE0B = UCHE_GMEM_RANGE_MIN)
+        self.assertEqual(S.UCHE_WRITE_THRU_BASE, S.GPU_BASE + 0xE07 * 4)
+        self.assertEqual(S.UCHE_TRAP_BASE, S.GPU_BASE + 0xE09 * 4)
+        self.assertEqual(p.read32(S.UCHE_WRITE_THRU_BASE), 0xFFFFF000)
+        self.assertEqual(p.read32(S.GPU_BASE + 0xE0B * 4), 16 << 20)
 
         # 4. CP_MEMCPY refuses > 1 MiB BEFORE writing anything
         writes_before = len(p.write_trace)

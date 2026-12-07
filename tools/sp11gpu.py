@@ -296,8 +296,8 @@ CP_INTERRUPT_STATUS = GPU_BASE + 0x823 * 4   # 0x03D0208C
 CP_SQE_INSTR_BASE = GPU_BASE + 0x830 * 4     # 0x03D020C0
 CP_APRIV_CNTL = GPU_BASE + 0x844 * 4         # 0x03D02110
 CP_PROTECT_CNTL = GPU_BASE + 0x84F * 4       # 0x03D0213C
+UCHE_WRITE_THRU_BASE = GPU_BASE + 0xE07 * 4
 UCHE_TRAP_BASE = GPU_BASE + 0xE09 * 4
-UCHE_WRITE_THRU_BASE = GPU_BASE + 0xE0B * 4
 UCHE_CLIENT_PF = GPU_BASE + 0xE19 * 4
 GBIF_HALT = GPU_BASE + 0x3C45 * 4            # 0x03D0F114 (NEVER write 1 before PREPARE_SLUMBER!)
 GBIF_HALT_ACK = GPU_BASE + 0x3C46 * 4        # 0x03D0F118
@@ -926,7 +926,14 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     sqe_fw = (fw_dir / 'gen70500_sqe.fw').read_bytes()
     if len(sqe_fw) <= 4:
         raise SP11Error('gen70500_sqe.fw too small')
-    cmd_db = parse_cmd_db(s.readmem(CMD_DB_PA, CMD_DB_SIZE))
+    # Read AOP cmd-db (static RPMh table) in 4 KiB chunks with local cache to avoid CDC stalls across repeated boots.
+    cmd_db_cache = Path('/tmp/sp11-cmd-db.bin')
+    if cmd_db_cache.exists() and cmd_db_cache.stat().st_size == CMD_DB_SIZE:
+        cmd_db_raw = cmd_db_cache.read_bytes()
+    else:
+        cmd_db_raw = b''.join(s.readmem(CMD_DB_PA + off, min(0x1000, CMD_DB_SIZE - off)) for off in range(0, CMD_DB_SIZE, 0x1000))
+        cmd_db_cache.write_bytes(cmd_db_raw)
+    cmd_db = parse_cmd_db(cmd_db_raw)
     # Pre-build and validate all HFI payloads before mutating any hardware register
     # so a malformed cmd-db never leaves GMU running without HFI start.
     hfi_msgs = (
@@ -1072,15 +1079,33 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     s.wr64(RBBM_SECVID_TSB_TRUSTED_BASE, 0)
     s.wr32(RBBM_SECVID_TSB_TRUSTED_SIZE, 0)
     s.wr32(RBBM_GBIF_CLIENT_QOS_CNTL, 0x02120212)
+    s.wr32(GPU_BASE + 4 * 0x0E3A, 0x010240E0)                  # UCHE_GBIF_GX_CONFIG (Linux a7xx hw_init)
     s.wr64(UCHE_TRAP_BASE, 0x0001FFFFFFFFF000)
     s.wr64(UCHE_WRITE_THRU_BASE, 0x0001FFFFFFFFF000)
+    s.wr64(GPU_BASE + 4 * 0x0E0B, 16 << 20)                    # UCHE_GMEM_RANGE_MIN (a740/X1-85: 16 MiB)
+    s.wr64(GPU_BASE + 4 * 0x0E0D, (16 << 20) + (3 << 20) - 1)  # UCHE_GMEM_RANGE_MAX (3 MiB GMEM)
+    s.wr32(GPU_BASE + 4 * 0x0E17, 1 << 23)                     # UCHE_CACHE_WAYS
+    s.wr32(GPU_BASE + 4 * 0x0E3C, 0x0006690E)                  # UCHE_CMDQ_CONFIG (Linux a7xx hw_init)
+    s.wr32(GPU_BASE + 4 * 0x0E01, (1 << 23) | (3 << 21))       # UCHE_MODE_CNTL (HBB=16 -> hbb_lo=3, min_acc=64b)
+    # Linux a6xx_set_ubwc_config for X1-85 (UBWC 4.0, HBB=16 -> hbb_lo=3, hbb_hi=0, min_acc_len_64b=1, amsbc=1)
+    s.wr32(GPU_BASE + 4 * 0x8E08, (1 << 11) | (1 << 4) | (1 << 3) | (3 << 1))  # RB_NC_MODE_CNTL
+    s.wr32(GPU_BASE + 4 * 0xB604, (1 << 3) | (3 << 1))                         # TPL1_NC_MODE_CNTL
+    s.wr32(GPU_BASE + 4 * 0xAE02, (2 << 4) | (1 << 3) | (3 << 1))              # SP_NC_MODE_CNTL
+    for pipe_id in (1, 2):                                     # PIPE_BR, PIPE_BV -> GRAS_NC_MODE_CNTL
+        s.wr32(GPU_BASE + 4 * 0x0A00, pipe_id << 12)           # CP_APERTURE_CNTL_HOST
+        s.wr32(GPU_BASE + 4 * 0x8602, 3 << 5)                  # GRAS_NC_MODE_CNTL (hbb_lo=3)
+    s.wr32(GPU_BASE + 4 * 0x0A00, 0)                           # CP_APERTURE_CNTL_HOST -> PIPE_NONE
+    s.wr32(GPU_BASE + 4 * 0x8E28, s.rd32(GPU_BASE + 4 * 0x8E28) | (1 << 11))   # RB_CMP_DBG_ECO_CNTL
     s.wr32(UCHE_CLIENT_PF, (1 << 7) | 1)
     s.wr32(RBBM_PERFCTR_CNTL, 1)
     s.wr32(CP_APRIV_CNTL, 0x0000007F)
+    s.wr32(GPU_BASE + 4 * 0x0AD0, 0x0000007F)                  # CP_BV_APRIV_CNTL (Linux a7xx hw_init)
+    s.wr32(GPU_BASE + 4 * 0x0B31, 0x0000007F)                  # CP_LPAC_APRIV_CNTL (Linux a7xx hw_init)
     s.wr64(CP_SQE_INSTR_BASE, CP_SQE_VA)
     s.wr64(CP_RB_BASE, CP_RB_VA)
     s.wr32(CP_RB_CNTL, CP_RB_CNTL_32K)
     s.wr64(CP_RB_RPTR_ADDR, CP_MEMPTRS_VA + CP_RPTR_SHADOW_OFF)
+    s.wr64(GPU_BASE + 4 * 0x0A98, CP_MEMPTRS_VA + 0x200)       # CP_BV_RB_RPTR_ADDR (clear of 0x00..0x180 fences)
     s.wr32(CP_SQE_CNTL, 1)
 
     wptr = _ring_submit(s, rb_pa, 0, build_cp_me_init(), rb_dwords)
