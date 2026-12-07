@@ -1189,8 +1189,7 @@ def main(argv=None, proxy=None) -> int:
     if args.cmd != 'survey' and not args.write:
         raise Refused(f'subcommand {args.cmd!r} writes hardware registers: pass --write explicitly')
     if proxy is None:
-        dev = args.port or q1n1proxy.find_port(serial=q1n1proxy.SP11_SERIAL)
-        proxy = q1n1proxy.Proxy(dev)
+        proxy = q1n1proxy.connect(device=args.port, serial=q1n1proxy.SP11_SERIAL)
     s = SP11Session(proxy, allow_writes=args.write)
     out: dict = {'cmd': args.cmd}
     dispatch = {'survey': cmd_survey, 'up': cmd_up, 'memcpy': cmd_memcpy, 'quiesce': cmd_quiesce}
