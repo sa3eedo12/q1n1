@@ -153,6 +153,21 @@ $(error WTAB=1 needs PAYLOAD=1: the write table is a service of the payload runn
 endif
 endif
 
+# Surface Pro 11 direct USB-C DWC3 CDC-ACM EL2 proxy (default off): builds $(OUT)/q1n1-cdc.efi from
+# dedicated *-cdc.obj objects with -DQ1N1_SP11_CDC_PROXY=1 so all existing targets stay byte-identical.
+CDC_PROXY ?= 0
+ifeq ($(CDC_PROXY),1)
+ifneq ($(SP11),1)
+$(error CDC_PROXY=1 needs SP11=1 (with SP11_USB_TABLE_C and SP11_STAGE_TABLE_C))
+endif
+ifeq ($(STK_SURVEY),1)
+$(error CDC_PROXY=1 cannot be combined with STK_SURVEY=1)
+endif
+ifeq ($(PAYLOAD),1)
+$(error CDC_PROXY=1 cannot be combined with PAYLOAD=1)
+endif
+endif
+
 .PHONY: all clean usb-probe usb-role-probe usb-role-fixture usb-role-change usb-serial usb-typec-probe usb-ucsi-probe
 all: $(OUT)/q1n1.efi stage
 stage: $(OUT)/q1n1-stage.bin $(OUT)/q1n1-stage-alt.bin $(OUT)/q1n1-stage-qemu.bin $(OUT)/q1n1-stage-qemu-alt.bin
@@ -620,6 +635,34 @@ payload-runner: $(OUT)/q1n1-payload.efi
 all: $(OUT)/q1n1-payload.efi $(PAYLOAD_BINS)
 endif
 
+ifeq ($(CDC_PROXY),1)
+CDC_HEADERS := platform/uefi/sp11-cdc-proxy.h platform/uefi/qcom-dwc3.h platform/uefi/q1n1-proxy.h
+CDC_IMAGE_OBJS := $(filter-out $(OUT)/qcom-dwc3.obj,$(Q1N1_IMAGE_OBJS)) $(OUT)/qcom-dwc3-cdc.obj $(OUT)/sp11-cdc-proxy.obj
+
+$(OUT)/qcom-dwc3-cdc.obj: platform/uefi/qcom-dwc3.c platform/uefi/qcom-dwc3.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
+
+$(OUT)/sp11-cdc-proxy.obj: platform/uefi/sp11-cdc-proxy.c $(CDC_HEADERS)
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
+
+$(OUT)/main-cdc.obj: platform/uefi/main.c $(CDC_HEADERS) platform/uefi/fbcon.h platform/uefi/boot-window.h \
+    platform/uefi/usb-ebs.h platform/uefi/gicv3.h platform/uefi/q1n1-bootinfo.h platform/uefi/live-battery.h \
+    platform/uefi/gpu-el2.h platform/uefi/call-service.h platform/uefi/ncm-proxy.h platform/uefi/usb-ports.h \
+    platform/uefi/sp11-ebs-ranges.h platform/uefi/sp11-fbgop.h platform/uefi/sp11-stage-table.h
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
+
+$(OUT)/q1n1-cdc.efi: $(OUT)/main-cdc.obj $(CDC_IMAGE_OBJS) $(SP11_OBJS)
+	$(LD) /subsystem:efi_application /entry:efi_main /nodefaultlib /machine:arm64 \
+	    /dynamicbase /out:$@ $^
+
+.PHONY: cdc-proxy
+cdc-proxy: $(OUT)/q1n1-cdc.efi
+all: $(OUT)/q1n1-cdc.efi
+endif
+
 $(OUT)/stage/%.obj: platform/uefi/%.c
 	@mkdir -p $(OUT)/stage
 	$(CC) $(STAGE_CFLAGS) -c $< -o $@
@@ -658,7 +701,7 @@ clean:
 	    $(OUT)/q1n1-stage-qemu.bin $(OUT)/q1n1-stage-qemu-alt.bin
 	rm -f $(OUT)/payloads/*.d $(OUT)/payloads/*.o $(OUT)/payloads/*.elf $(OUT)/payloads/*.bin
 	rm -rf $(OUT)/payloads/xhci0 $(OUT)/payloads/xhci1
-	rm -f $(OUT)/*.obj $(OUT)/q1n1.efi $(OUT)/q1n1-stk.efi $(OUT)/q1n1-payload.efi $(OUT)/q1n1-usb-probe.efi \
+	rm -f $(OUT)/*.obj $(OUT)/q1n1.efi $(OUT)/q1n1-stk.efi $(OUT)/q1n1-payload.efi $(OUT)/q1n1-cdc.efi $(OUT)/q1n1-usb-probe.efi \
 	    $(OUT)/q1n1-usb-role-probe.efi $(OUT)/usb-role-fixture.efi \
 	    $(OUT)/q1n1-usb-role-change.efi $(OUT)/q1n1-usb-serial.efi $(OUT)/q1n1-usb-typec-probe.efi \
 	    $(OUT)/q1n1-usb-ucsi-probe.efi $(OUT)/q1n1-usb-usbc-probe.efi $(OUT)/q1n1-usb-ucsi-reg-probe.efi \

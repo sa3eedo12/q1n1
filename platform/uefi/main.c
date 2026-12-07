@@ -65,6 +65,18 @@
 #include "sp11-payload-wtab.h"
 #endif
 #endif
+/* Surface Pro 11 direct USB-C DWC3 CDC-ACM EL2 proxy (default off; Makefile CDC_PROXY=1).
+ * With the gate at 0 nothing below #if Q1N1_SP11_CDC_PROXY reaches the compiler. */
+#ifndef Q1N1_SP11_CDC_PROXY
+#define Q1N1_SP11_CDC_PROXY 0
+#endif
+#if Q1N1_SP11_CDC_PROXY
+#if Q1N1_SP11_STK_SURVEY || Q1N1_SP11_PAYLOAD
+#error "Q1N1_SP11_CDC_PROXY=1 cannot be combined with STK_SURVEY or PAYLOAD"
+#endif
+#include "sp11-cdc-proxy.h"
+static struct sp11_cdc sp11_cdc;
+#endif
 
 static struct {
     volatile uint32_t *pixels;
@@ -759,8 +771,13 @@ static void reset_now(void)
         q1n1_gic_stop(&gic);
         /* Present a clean USB disconnect so the Mac notices the reboot at once. */
         q1n1_usb_ports_stop(usb_ports);
+#if Q1N1_SP11_CDC_PROXY
+        sp11_cdc_stop(&sp11_cdc);
+#endif
     }
+#if !Q1N1_SP11_CDC_PROXY
     if (rt && rt->reset_system) rt->reset_system(0, 0, 0, NULL);
+#endif
     __asm__ volatile("mov x0, #0x0009\n movk x0, #0x8400, lsl #16\n smc #0" ::: "x0", "x1", "x2", "x3", "memory");
     for (;;) __asm__ volatile("wfe");
 }
@@ -1663,6 +1680,156 @@ static efi_status sp11_payload_prepare(struct efi_system_table *st, struct efi_l
 }
 #endif /* Q1N1_SP11_PAYLOAD */
 
+#if Q1N1_SP11_CDC_PROXY
+/* ---- Surface Pro 11 direct USB-C CDC-ACM EL2 proxy (sp11-cdc-proxy.h) ---- */
+#define SP11_CDC_HEAP_BYTES (4u << 20)
+
+static int sp11_cdc_rd32(void *ctx, uint64_t addr, uint32_t *out)
+{
+    (void)ctx;
+    return live_read(NULL, out, addr, 4) != 0;
+}
+
+static int sp11_cdc_wr32(void *ctx, uint64_t addr, uint32_t val)
+{
+    (void)ctx;
+    return live_write32(NULL, addr, val) != 0;
+}
+
+static int sp11_cdc_is_device(void *ctx, uint64_t addr)
+{
+    uint32_t attr = 0;
+    if (live_attr(ctx, addr, &attr)) return 0;
+    return q1n1_mmu_attr_device(attr);
+}
+
+static uint64_t sp11_cdc_now_ticks(void *ctx) { (void)ctx; return counter(); }
+static uint64_t sp11_cdc_hz(void *ctx) { (void)ctx; return hz; }
+static void sp11_cdc_delay(void *ctx, uint64_t us) { (void)ctx; qdwc3_delay_us(us); }
+
+static void sp11_cdc_log(void *ctx, const char *line)
+{
+    (void)ctx;
+    con_puts(line);
+    con_puts("\n");
+}
+
+static void sp11_cdc_draw_status(void *ctx, const struct sp11_cdc *c)
+{
+    (void)ctx;
+    if (!console_enabled) return;
+    const struct qdwc3_stats *u = &c->dev.stats;
+    const struct q1n1_proxy_stats *p = &q1n1_proxy_stats;
+    uint32_t dsts = qdwc3_rd(c->dwc3_base + 0xc70cu);
+    uint32_t s2cr3 = 0;
+    live_read(NULL, &s2cr3, c->smmu_base + SP11_CDC_S2CR3_OFF, 4);
+    uint32_t lnk = (dsts >> 18) & 0xfu;
+
+    for (uint32_t r = status_row; r < status_row + 6; r++) con_clear_row(r);
+    con_at(status_row, 0);
+    con_puts("up "); con_dec(hz ? (counter() - c->start_ticks) / hz : 0);
+    con_puts(" s | reset in "); con_dec(sp11_cdc_remaining_s(c));
+    con_puts(" s | SMMU S2CR3="); con_hexn(s2cr3, 8); con_puts("\n");
+
+    con_puts("DWC3 DSTS="); con_hexn(dsts, 8);
+    con_puts(" lnk="); con_puts(sp11_cdc_link_state_name(lnk));
+    con_puts(" spd="); con_dec(dsts & 7u);
+    con_puts(" ev="); con_dec(u->events);
+    con_puts(" miss="); con_dec(u->dma_mismatch);
+    con_puts(" ovf="); con_dec(u->overflow); con_puts("\n");
+
+    con_puts("USB rst="); con_dec(u->resets);
+    con_puts(" conn="); con_dec(u->connects);
+    con_puts(" disc="); con_dec(u->disconnects);
+    con_puts(" setup="); con_dec(u->setups);
+    con_puts(" cfg="); con_dec(u->configured);
+    con_puts(" rdy="); con_dec((uint64_t)qdwc3_ready(&c->dev, 0));
+    con_puts(" last="); con_hexn(u->last_setup, 8); con_puts("\n");
+
+    con_puts("USB rx="); con_dec(u->rx_bytes);
+    con_puts(" B tx="); con_dec(u->tx_bytes);
+    con_puts(" B cmd_err="); con_dec(u->command_failures);
+    con_puts(" stalls="); con_dec(u->stalls);
+    con_puts(" rest="); con_hexn(u->restored, 3); con_puts("\n");
+
+    con_puts("PROXY req="); con_dec(p->requests);
+    con_puts(" ops="); con_dec(p->proxy_calls);
+    con_puts(" op="); con_hexn(p->last_opcode, 3);
+    con_puts(" rd="); con_dec(p->read_bytes);
+    con_puts(" B wr="); con_dec(p->write_bytes);
+    con_puts(" B exc="); con_dec(p->exceptions); con_puts("\n");
+
+    con_puts("bootinfo="); con_addr((uintptr_t)&info);
+    con_puts(" heap="); con_addr(info.heap_base);
+    con_puts(" ("); con_dec(info.heap_size >> 20); con_puts(" MiB)");
+}
+
+static void sp11_cdc_el2_main(void) __attribute__((noreturn));
+static void sp11_cdc_el2_main(void)
+{
+    info.current_el = current_el();
+    proxy_start = counter();
+    last_shift = last_swap = proxy_start;
+
+    con_init(info.fb_base, (uint32_t)info.fb_width, (uint32_t)info.fb_height,
+             (uint32_t)info.fb_stride, (uint32_t)info.fb_format);
+    con_retains(0);
+    con_clear();
+    con_bar(0x35e38b);
+    con_at(1, 0);
+    con_puts("q1n1 SP11 CDC-ACM EL2 PROXY | build " SP11_BUILD_STAMP "\n");
+    con_puts("EL2 confirmed (entry EL"); con_dec(info.entry_el);
+    con_puts("), timer "); con_dec(hz); con_puts(" Hz\n");
+    con_puts("dma 1 MiB @ "); con_addr(info.dma_base);
+    con_puts(", heap "); con_dec(info.heap_size >> 20);
+    con_puts(" MiB @ "); con_addr(info.heap_base); con_puts("\n");
+    con_puts("target: usb_1_ss0 0x0a600000 qscratch 0x0a6f8800 smmu 0x15000000 SMR3\n");
+
+    struct sp11_cdc_ops ops = {
+        .ctx = NULL,
+        .rd32 = sp11_cdc_rd32,
+        .wr32 = sp11_cdc_wr32,
+        .is_device_mapped = sp11_cdc_is_device,
+        .now_ticks = sp11_cdc_now_ticks,
+        .hz = sp11_cdc_hz,
+        .delay_us = sp11_cdc_delay,
+        .log = sp11_cdc_log,
+        .on_status = sp11_cdc_draw_status,
+    };
+
+    int rc = sp11_cdc_start(&sp11_cdc, &ops, SP11_CDC_DWC3_BASE, SP11_CDC_QSCRATCH_BASE,
+                            SP11_CDC_SMMU_BASE, (uint8_t *)(uintptr_t)info.dma_base, info.dma_size);
+    if (rc) {
+        con_bar(0xff3040);
+        con_puts("SP11 CDC FAILED: "); con_puts(sp11_cdc_error_name(rc));
+        con_puts(" step="); con_dec((uint64_t)sp11_cdc.fail_step);
+        con_puts(" detail="); con_hexn(sp11_cdc.fail_detail, 8); con_puts("\n");
+        sp11_cdc_stop(&sp11_cdc);
+        con_puts("State restored; PSCI SYSTEM_RESET in 20 s...\n");
+        wait_seconds(20);
+        reset_now();
+    }
+
+    info.usb_stats = (uintptr_t)&sp11_cdc.dev.stats;
+    proxy_io = &sp11_cdc.io;
+    con_puts("SMMU S2CR3=0x10003 OK | qscratch hs="); con_hexn(sp11_cdc.saved_qs_hs, 8);
+    con_puts(" ss="); con_hexn(sp11_cdc.saved_qs_ss, 8); con_puts("\n");
+    con_puts("USB CDC ACTIVE: 1209:316D serial SP11-Q1N1-EL2 (watchdog 120s/600s)\n");
+
+    status_row = con_row() + 1;
+    if (status_row + 7 > con_rows()) status_row = con_rows() > 7 ? con_rows() - 7 : 0;
+    sp11_cdc_draw_status(NULL, &sp11_cdc);
+
+    uint64_t exit_val = q1n1_proxy_run(&sp11_cdc.io, Q1N1_START_BOOT, 0, (uintptr_t)&info);
+    con_at(status_row + 7, 0);
+    con_puts(exit_val ? "SP11 CDC: P_EXIT received; stopping & PSCI SYSTEM_RESET\n"
+                      : "SP11 CDC: watchdog timeout; stopping & PSCI SYSTEM_RESET\n");
+    sp11_cdc_stop(&sp11_cdc);
+    wait_seconds(3);
+    reset_now();
+}
+#endif /* Q1N1_SP11_CDC_PROXY */
+
 void q1n1_main(void) __attribute__((noreturn));
 void q1n1_main(void)
 {
@@ -1690,6 +1857,9 @@ void q1n1_main(void)
         out("HALTED - NO RESET - SLBOUNCE DID NOT REACH EL2\n");
         for (;;) __asm__ volatile("wfe");
     }
+#endif
+#if Q1N1_SP11_CDC_PROXY
+    if (mode == MODE_USB_PROXY) sp11_cdc_el2_main();
 #endif
     if (mode != MODE_FOOTHOLD) proxy_main();
     uint64_t el = current_el(), midr;
@@ -2184,6 +2354,53 @@ static efi_status sp11_payload_flow(efi_handle handle, struct efi_system_table *
 }
 #endif /* Q1N1_SP11_PAYLOAD */
 
+#if Q1N1_SP11_CDC_PROXY
+static efi_status sp11_cdc_efi_flow(efi_handle handle, struct efi_system_table *st, struct efi_loaded_image *image)
+{
+    rt = st->runtime_services;
+    hz = frequency();
+    if (!image || !rt || !hz || !fb.pixels || (before_el != 1 && before_el != 2)) {
+        firmware_out(st, "SP11 CDC REFUSED: LoadedImage, runtime services, timer, or framebuffer missing.\n");
+        return EFI_UNSUPPORTED;
+    }
+    uint64_t dma = 0xffffffffull;
+    efi_status status = st->boot->allocate_pages(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA,
+                                                 QDWC3_ARENA_SIZE / 4096, &dma);
+    if (status || (dma & 0xfffu)) {
+        firmware_out(st, "SP11 CDC REFUSED: could not allocate 1 MiB DMA arena below 4 GiB.\n");
+        return EFI_UNSUPPORTED;
+    }
+    uint64_t heap = 0;
+    status = st->boot->allocate_pages(0, EFI_LOADER_DATA, SP11_CDC_HEAP_BYTES / 4096, &heap);
+    if (status) {
+        st->boot->free_pages(dma, QDWC3_ARENA_SIZE / 4096);
+        firmware_out(st, "SP11 CDC REFUSED: could not allocate 4 MiB scratch heap.\n");
+        return EFI_UNSUPPORTED;
+    }
+    info.magic = Q1N1_BOOTINFO_MAGIC; info.version = 1; info.size = sizeof(info);
+    info.image_base = (uintptr_t)image->image_base; info.image_size = image->image_size;
+    info.entry_el = before_el; info.timer_hz = hz;
+    info.system_table = (uintptr_t)st; info.runtime_services = (uintptr_t)rt;
+    info.config_tables = (uintptr_t)st->tables; info.config_count = st->table_count;
+    info.fb_base = (uintptr_t)fb.pixels; info.fb_size = fb.bytes; info.fb_width = fb.width;
+    info.fb_height = fb.height; info.fb_stride = fb.stride; info.fb_format = fb.format;
+    info.heap_base = heap; info.heap_size = SP11_CDC_HEAP_BYTES;
+    info.dma_base = dma; info.dma_size = QDWC3_ARENA_SIZE;
+    info.usb_dwc3 = SP11_CDC_DWC3_BASE; info.usb_qscratch = SP11_CDC_QSCRATCH_BASE;
+    info.proxy_stats = (uintptr_t)&q1n1_proxy_stats; info.exception = (uintptr_t)&exception;
+    info.mode = MODE_USB_PROXY;
+    find_smbios(st);
+    mode = MODE_USB_PROXY;
+    uart.enabled = 0;
+    firmware_out(st, "SP11 CDC: DMA + 4 MiB heap allocated; leaving firmware for EL2 USB proxy.\n");
+    status = leave_firmware(handle, st, "Leaving firmware for SP11 CDC EL2 proxy.\n");
+    st->boot->free_pages(heap, SP11_CDC_HEAP_BYTES / 4096);
+    st->boot->free_pages(dma, QDWC3_ARENA_SIZE / 4096);
+    mode = MODE_FOOTHOLD;
+    return status;
+}
+#endif /* Q1N1_SP11_CDC_PROXY */
+
 efi_status efi_main(efi_handle handle, struct efi_system_table *st)
 {
     efi_guid loaded_guid = {0x5b1b31a1,0x9562,0x11d2,{0x8e,0x3f,0,0xa0,0xc9,0x69,0x72,0x3b}};
@@ -2199,6 +2416,9 @@ efi_status efi_main(efi_handle handle, struct efi_system_table *st)
     sp11_report_gop(st);
 #endif
     firmware_out(st,uart.base ? "ACPI SPCR UART found.\n" : "No usable ACPI SPCR UART.\n");
+#if Q1N1_SP11_CDC_PROXY
+    if (option(image,"--el2") || option(image,"--cdc-proxy")) return sp11_cdc_efi_flow(handle, st, image);
+#endif
     if (option(image,"--boot") || option(image,"--uart-proxy")) return proxy_efi_main(handle, st, image);
     if (!option(image,"--el2")) {
         firmware_out(st,"Preflight only. No ExitBootServices or UART MMIO.\n");

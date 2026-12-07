@@ -84,7 +84,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--wait', type=float, default=180, help='Seconds to wait for the exact A16 USB identity')
     parser.add_argument('--list', action='store_true', help='Only list matched serial ports; do not open')
-    parser.add_argument('--serial', default='A16-Q1N1-UEFI', choices=['A16-Q1N1-UEFI', 'A16-Q1N1-EL2'],
+    parser.add_argument('--serial', default='A16-Q1N1-UEFI',
+                        choices=['A16-Q1N1-UEFI', 'A16-Q1N1-EL2', 'SP11-Q1N1-EL2'],
                         help='Exact USB serial string: firmware UEFI app or q1n1 after ExitBootServices')
     parser.add_argument('--data-interface', type=int, default=1, choices=[1, 3],
                         help='CDC data interface whose port to open (EL2 device: 1 or 3)')

@@ -170,7 +170,46 @@ static const uint8_t config_descriptor[] = {
 };
 _Static_assert(sizeof(config_descriptor) == 97, "CDC configuration length");
 static const uint8_t languages[4] = {4, 3, 0x09, 0x04};
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+static const char *const strings[] = {"q1n1", "q1n1 SP11 EL2 serial", "SP11-Q1N1-EL2"};
+#if defined(__aarch64__) && !defined(Q1N1_CDC_HOST_TEST)
+static uint64_t qdwc3_dcache_line(void)
+{
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    return UINT64_C(4) << ((ctr >> 16) & 0xfu);
+}
+/* Explicit PoC cache maintenance for Normal-WB DMA buffers on SP11 under SMMU
+ * bypass: harmless if the interconnect is coherent, required if non-coherent. */
+static void qdwc3_cache_clean(const void *ptr, size_t len)
+{
+    if (!len) return;
+    uint64_t line = qdwc3_dcache_line();
+    uint64_t start = (uintptr_t)ptr & ~(line - 1);
+    uint64_t end = (uintptr_t)ptr + len;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint64_t p = start; p < end; p += line)
+        __asm__ volatile("dc cvac, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+static void qdwc3_cache_clean_inv(void *ptr, size_t len)
+{
+    if (!len) return;
+    uint64_t line = qdwc3_dcache_line();
+    uint64_t start = (uintptr_t)ptr & ~(line - 1);
+    uint64_t end = (uintptr_t)ptr + len;
+    __asm__ volatile("dsb sy" ::: "memory");
+    for (uint64_t p = start; p < end; p += line)
+        __asm__ volatile("dc civac, %0" : : "r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+#else
+static void qdwc3_cache_clean(const void *ptr, size_t len) { (void)ptr; (void)len; }
+static void qdwc3_cache_clean_inv(void *ptr, size_t len) { (void)ptr; (void)len; }
+#endif
+#else
 static const char *const strings[] = {"q1n1", "q1n1 A16 EL2 serial", "A16-Q1N1-EL2"};
+#endif
 
 static int ep_command(struct qdwc3 *d, uint8_t ep, uint32_t cmd, uint32_t p0, uint32_t p1, uint32_t p2)
 {
@@ -215,6 +254,13 @@ static int start_trb(struct qdwc3 *d, uint8_t ep, uint32_t trbctl, uint32_t leng
     put32le(trb + 4, (uint32_t)(buffer >> 32));
     put32le(trb + 8, DWC3_TRB_SIZE_LENGTH(length));
     put32le(trb + 12, DWC3_TRB_CTRL_HWO | DWC3_TRB_CTRL_ISP_IMI | DWC3_TRB_CTRL_LST | trbctl);
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+    if (length) {
+        if (ep & 1u) qdwc3_cache_clean(d->ep[ep].buffer, length);
+        else qdwc3_cache_clean_inv(d->ep[ep].buffer, length);
+    }
+    qdwc3_cache_clean_inv(trb, 64);
+#endif
     if (ep_command(d, ep, DWC3_DEPCMD_STARTTRANSFER, (uint32_t)(address >> 32), (uint32_t)address, 0)) return -1;
     d->ep[ep].in_progress = 1;
     return 0;
@@ -327,10 +373,18 @@ static void handle_setup(struct qdwc3 *d)
 static void ep0_xfer_done(struct qdwc3 *d, uint8_t ep)
 {
     switch (d->ep0_state) {
-    case EP0_SETUP: handle_setup(d); break;
+    case EP0_SETUP:
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+        qdwc3_cache_clean_inv(d->ep[EP0_OUT].buffer, 64);
+#endif
+        handle_setup(d);
+        break;
     case EP0_RECV_STATUS_DONE: case EP0_SEND_STATUS_DONE: start_setup(d); break;
     case EP0_DATA_SEND_DONE: d->ep0_state = EP0_RECV_STATUS; break;
     case EP0_DATA_RECV_DONE:
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+        qdwc3_cache_clean_inv(d->ep[ep].buffer, 64);
+#endif
         bytes_copy(d->ep0_read_buffer, d->ep[ep].buffer, d->ep0_read_length);
         d->ep0_state = EP0_SEND_STATUS;
         break;
@@ -387,8 +441,14 @@ static void bulk_out_done(struct qdwc3 *d, uint8_t ep)
 {
     int pipe = pipe_for_ep(ep, 0);
     if (pipe < 0) return;
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+    qdwc3_cache_clean_inv(d->ep[ep].trb, 64);
+#endif
     uint32_t remaining = get32le(d->ep[ep].trb + 8) & DWC3_TRB_SIZE_MASK;
     uint32_t received = remaining <= HS_PACKET ? HS_PACKET - remaining : 0;
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+    qdwc3_cache_clean_inv(d->ep[ep].buffer, received);
+#endif
     size_t kept = ring_write(&d->pipe[pipe].host2device, d->ep[ep].buffer, received);
     d->stats.rx_bytes += kept;
     d->stats.dropped_rx += received - kept;
@@ -450,6 +510,14 @@ void qdwc3_poll(struct qdwc3 *d)
 {
     uint32_t count = rd(d, DWC3_GEVNTCOUNT(0)) & DWC3_GEVNTCOUNT_MASK;
     if (count > EVENT_BYTES) { d->stats.overflow++; count = EVENT_BYTES; }
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+    if (count) {
+        uint32_t first = EVENT_BYTES - d->event_offset;
+        if (first > count) first = count;
+        qdwc3_cache_clean_inv(d->events + d->event_offset, first);
+        if (count > first) qdwc3_cache_clean_inv(d->events, count - first);
+    }
+#endif
     __asm__ volatile("dmb oshld" ::: "memory");
     for (uint32_t n = 0; n < count; n += 4) {
         uint32_t e = get32le(d->events + d->event_offset);
@@ -518,10 +586,19 @@ int qdwc3_takeover(struct qdwc3 *d, uintptr_t regs, uintptr_t qscratch,
     bytes_fill(trbs, 0, TRB_BYTES);
     uint8_t *cursor = trbs + TRB_BYTES;
     for (unsigned ep = 0; ep < 10; ep++) {
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+        /* 128-byte TRB stride avoids cross-endpoint cache-line sharing under non-coherent DMA. */
+        d->ep[ep].trb = trbs + ep * 128;
+#else
         d->ep[ep].trb = trbs + ep * 16;
+#endif
         d->ep[ep].buffer = cursor;
         cursor += (ep <= EP0_IN || pipe_for_ep(ep, 0) >= 0 || pipe_for_ep(ep, 1) >= 0) ? XFER_BYTES : 0;
     }
+#if defined(Q1N1_SP11_CDC_PROXY) && Q1N1_SP11_CDC_PROXY
+    qdwc3_cache_clean_inv(d->events, EVENT_BYTES);
+    qdwc3_cache_clean_inv(trbs, TRB_BYTES);
+#endif
     for (unsigned i = 0; i < QDWC3_PIPES; i++) {
         d->pipe[i].host2device = (struct qdwc3_ring){cursor, RING_BYTES, 0, 0}; cursor += RING_BYTES;
         d->pipe[i].device2host = (struct qdwc3_ring){cursor, RING_BYTES, 0, 0}; cursor += RING_BYTES;

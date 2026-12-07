@@ -151,6 +151,7 @@ EXCEPTION_FIELDS = [f'x{n}' for n in range(31)] + ['sp', 'spsr', 'elr', 'esr', '
 
 PROXY_SERIAL = 'A16-Q1N1-EL2'
 DIRECT_SERIAL = 'A16-Q1N1-EL2B'
+SP11_SERIAL = 'SP11-Q1N1-EL2'
 PROXY_INTERFACE = 1   # first CDC ACM data interface = proxy port
 CONSOLE_INTERFACE = 3  # second data interface = q1n1 console
 
@@ -215,8 +216,9 @@ def find_ports(serial=PROXY_SERIAL, interface=PROXY_INTERFACE):
     spec.loader.exec_module(module)
     ports, _ = module.inventory(serial, interface)
     if serial == PROXY_SERIAL:
-        direct, _ = module.inventory(DIRECT_SERIAL, interface)
-        ports += [path for path in direct if path not in ports]
+        for extra in (DIRECT_SERIAL, SP11_SERIAL):
+            more, _ = module.inventory(extra, interface)
+            ports += [path for path in more if path not in ports]
     return ports
 
 
