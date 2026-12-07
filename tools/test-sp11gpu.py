@@ -286,7 +286,7 @@ class TestSP11GPU(unittest.TestCase):
         base = 0xCDABC000
         gmu_pt = S.build_gmu_tables(base)
         self.assertEqual(gmu_pt.walk(S.GMU_ICACHE_VA)[0], base + S.ARENA_OFF['gmu_icache'][0])
-        self.assertEqual(gmu_pt.walk(S.GMU_DUMMY_VA)[0], base + S.ARENA_OFF['gmu_dummy'][0])
+        self.assertEqual(gmu_pt.walk(S.GMU_DUMMY_VA)[0], base + S.ARENA_OFF['gmu_dummy'][0] + 0x10000)
         self.assertEqual(gmu_pt.walk(S.GMU_HFI_VA)[0], base + S.ARENA_OFF['gmu_hfi'][0])
         self.assertIsNone(gmu_pt.walk(0x80000000))
 

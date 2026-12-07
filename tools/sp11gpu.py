@@ -213,8 +213,9 @@ PTE_AF = 1 << 10
 PTE_NG = 1 << 11
 
 PTE_PRIV_RW_NC = PTE_NG | PTE_AF | PTE_SH_OS | PTE_ATTR_NC
+PTE_PRIV_RW_WB = PTE_NG | PTE_AF | PTE_SH_IS | PTE_ATTR_WB
 PTE_UNPRIV_RW_NC = PTE_PRIV_RW_NC | PTE_AP_UNPRIV
-PTE_UNPRIV_RW_WB = PTE_NG | PTE_AF | PTE_SH_IS | PTE_ATTR_WB | PTE_AP_UNPRIV
+PTE_UNPRIV_RW_WB = PTE_PRIV_RW_WB | PTE_AP_UNPRIV
 
 # GMU (0x03D00000 + 4 * dword)
 GPU_BASE = 0x03D00000
@@ -316,33 +317,35 @@ CP_MEMCPY = 117
 
 # Arena layout (4 MiB scratch heap from q1n1 bootinfo.heap_base, e.g. 0xcdabc000)
 ARENA_MIN_SIZE = 4 << 20
+ARENA_ADOPT_SIZE = 16 << 20
+ARENA_ADOPT_POOL = (0x400000, 0x700000)      # 7 MiB SMMU pool (>= 0x603000 adreno.POOL_BYTES) in 16 MiB arena
 ARENA_OFF = {
     'cb1_tables': (0x000000, 0x010000),      # 64 KiB LPAE tables for GMU CB1
     'cb0_tables': (0x010000, 0x010000),      # 64 KiB LPAE tables for GPU CB0
     'gmu_log':    (0x020000, 0x004000),      # 16 KiB GMU log
     'gmu_hfi':    (0x024000, 0x004000),      # 16 KiB HFI table + 3 queues
-    'gmu_dummy':  (0x028000, 0x004000),      # 16 KiB GMU 0x300000 dummy page (clears Boot 40 U17 CB1 fault)
+    'gmu_dummy':  (0x028000, 0x014000),      # 80 KiB GMU prealloc scratch (0x100000/200000/300000/60000000)
     'gmu_icache': (0x040000, 0x020000),      # 128 KiB GMU icache (80,532 B used)
     'cp_sqe':     (0x060000, 0x020000),      # 128 KiB SQE firmware (77,328 B used)
     'cp_rb':      (0x080000, 0x008000),      # 32 KiB ring buffer (BUFSZ=12 -> 0x20C)
     'cp_memptrs': (0x088000, 0x001000),      # 4 KiB shadow RPTR (+0x0) + fences (+0x100, +0x104)
-    'snap_smmu':  (0x090000, 0x070000),      # 448 KiB monitor pool / coherent scratch
-    'copy_src':   (0x100000, 0x100000),      # 1 MiB CP_MEMCPY source buffer
-    'copy_dst':   (0x200000, 0x100000),      # 1 MiB CP_MEMCPY destination buffer
+    'snap_smmu':  (0x090000, 0x104000),      # 1040 KiB monitor SMMU pool (>= 1028 KiB adreno.POOL_BYTES)
+    'copy_src':   (0x1A0000, 0x100000),      # 1 MiB CP_MEMCPY source buffer
+    'copy_dst':   (0x2A0000, 0x100000),      # 1 MiB CP_MEMCPY destination buffer
 }
 
-# GPU & GMU IOVAs
+# GPU & GMU IOVAs (GMU Cortex-M3 external data aperture starts at 0x60000000)
 GMU_ICACHE_VA = 0x00004000
-GMU_DUMMY_VA = 0x00300000
-GMU_LOG_VA = 0x00400000
-GMU_HFI_VA = 0x00500000
+GMU_DUMMY_VA = 0x60000000
+GMU_LOG_VA = 0x60004000
+GMU_HFI_VA = 0x60008000
 
 CP_SQE_VA = 0x00100000
 CP_RB_VA = 0x00200000
 CP_MEMPTRS_VA = 0x00300000
 CP_RPTR_SHADOW_OFF = 0x000
 CP_FENCE_OFF = 0x100
-MONITOR_FENCE_OFF = 0x104
+MONITOR_FENCE_OFF = 0x080
 CP_COPY_SRC_VA = 0x00400000
 CP_COPY_DST_VA = 0x00500000
 CP_RB_CNTL_32K = 0x0000020C                  # BUFSZ=12 (2^(12+1) = 8192 dwords = 32 KiB), NO_UPDATE=0
@@ -467,22 +470,21 @@ def build_perf_table_a7xx(cmd_db: dict, seq: int = 1, max_opps: int = 1) -> list
     mx = cmd_db['mx.lvl']['levels']
     gpu = [(0, 0)] + [(hz, lvl) for hz, lvl, _bw in X1E_GPU_OPPS[:max_opps]]
     gmu = [(0, 0)] + list(X1E_GMU_OPPS[:1])
-    # struct a6xx_hfi_msg_perf_table: hdr, num_gpu, num_gmu, gx_votes[16]*2 (vote, freq), cx_votes[4]*2, + 16 pad
-    # Exact 59-dword non-legacy A7XX layout: 1 hdr + 2 counts + 16*2 gx + 4*2 cx + 16 acd/dep = 59 dwords (0x3b)
+    # struct a6xx_hfi_msg_perf_table (Linux a6xx_hfi.h):
+    # hdr(1) + num_gpu(1) + num_gmu(1) + gx_votes[16]*3 (vote, acd, freq) + cx_votes[4]*2 (vote, freq) = 59 (0x3b)
     payload = [len(gpu), len(gmu)]
     for i in range(16):
         if i < len(gpu):
             hz, lvl = gpu[i]
-            payload += [_arc_vote(gfx, gmxc, lvl), hz // 1000]
+            payload += [_arc_vote(gfx, gmxc, lvl), 0xFFFFFFFF, hz // 1000]
         else:
-            payload += [0, 0]
+            payload += [0, 0, 0]
     for i in range(4):
         if i < len(gmu):
             hz, lvl = gmu[i]
             payload += [_arc_vote(cx, mx, lvl), hz // 1000]
         else:
             payload += [0, 0]
-    payload += [0] * 16                      # gx_acd_votes[16] = 0 (ACD disabled)
     total = 1 + len(payload)
     assert total == 0x3B, f'unexpected perf table size {total:#x}'
     return [hfi_header(seq, HFI_MSG_PERF_TABLE, total)] + payload
@@ -494,6 +496,8 @@ def build_bw_table_a7xx(cmd_db: dict, seq: int = 2, max_opps: int = 1) -> list[i
     sh0 = cmd_db['SH0']['addr']
     acv = cmd_db['ACV']['addr']
     cn0 = cmd_db.get('CN0', {'addr': 0})['addr']
+    sh0_u, sh0_w, _ = struct.unpack_from('<IHB', bytes.fromhex(cmd_db['SH0']['aux_hex']))
+    mc0_u, mc0_w, _ = struct.unpack_from('<IHB', bytes.fromhex(cmd_db['MC0']['aux_hex']))
     bws = [0] + [bw for _hz, _lvl, bw in X1E_GPU_OPPS[:max_opps]]
     addrs = [sh0, mc0, acv]
     rows = []
@@ -501,8 +505,10 @@ def build_bw_table_a7xx(cmd_db: dict, seq: int = 2, max_opps: int = 1) -> list[i
         if bw == 0:
             rows.append([_bcm_word(True, False, 0, 0), _bcm_word(True, False, 0, 0), _bcm_word(True, False, 0, 0)])
         else:
-            vote = min(max(bw // 64, 1), 0x3FFF)
-            rows.append([_bcm_word(True, True, vote, vote), _bcm_word(True, True, vote, vote), _bcm_word(True, True, 0, 8)])
+            v_sh0 = min(max(bw * sh0_w // 16 * 1000 // max(sh0_u, 1), 1), 0x3FFF)
+            v_mc0 = min(max(bw * mc0_w // 4 * 1000 // max(mc0_u, 1), 1), 0x3FFF)
+            acv_cmd = _bcm_word(True, True, 0, 1 << 3) if bw >= 16_500_000 else _bcm_word(True, False, 0, 0)
+            rows.append([_bcm_word(True, True, v_sh0, v_sh0), _bcm_word(True, True, v_mc0, v_mc0), acv_cmd])
     ddr_wait = 0x7
     payload = [len(bws), 1, len(addrs), 1, ddr_wait]
     payload += [cn0] + [0] * 5
@@ -603,10 +609,14 @@ class PageTables:
 
 
 def build_gmu_tables(arena_base: int) -> PageTables:
-    """CB1 (GMU SID 5) tables: icache + 0x300000 dummy (fixes Boot 40 U17) + log + HFI."""
+    """CB1 (GMU SID 5) tables: icache + gen70500_gmu prealloc regions (0x100000/200000/300000/60000000) + log + HFI."""
     pt = PageTables(arena_base + ARENA_OFF['cb1_tables'][0], ARENA_OFF['cb1_tables'][1])
     pt.map(GMU_ICACHE_VA, arena_base + ARENA_OFF['gmu_icache'][0], ARENA_OFF['gmu_icache'][1], PTE_PRIV_RW_NC)
-    pt.map(GMU_DUMMY_VA, arena_base + ARENA_OFF['gmu_dummy'][0], ARENA_OFF['gmu_dummy'][1], PTE_PRIV_RW_NC)
+    dum = arena_base + ARENA_OFF['gmu_dummy'][0]
+    pt.map(0x00100000, dum + 0x00000, 0x8000, PTE_PRIV_RW_NC)
+    pt.map(0x00200000, dum + 0x08000, 0x4000, PTE_PRIV_RW_NC)
+    pt.map(0x00300000, dum + 0x0C000, 0x4000, PTE_PRIV_RW_NC)
+    pt.map(GMU_DUMMY_VA, dum + 0x10000, 0x4000, PTE_UNPRIV_RW_NC)
     pt.map(GMU_LOG_VA, arena_base + ARENA_OFF['gmu_log'][0], ARENA_OFF['gmu_log'][1], PTE_UNPRIV_RW_NC)
     pt.map(GMU_HFI_VA, arena_base + ARENA_OFF['gmu_hfi'][0], ARENA_OFF['gmu_hfi'][1], PTE_UNPRIV_RW_NC)
     return pt
@@ -615,10 +625,11 @@ def build_gmu_tables(arena_base: int) -> PageTables:
 def build_gpu_tables(arena_base: int, include_copy: bool = True, coherent: bool = True) -> PageTables:
     """CB0 (GPU SID 0 & 1) tables: SQE, ring, memptrs, optional copy buffers; L1[1..3] empty for monitor."""
     pt = PageTables(arena_base + ARENA_OFF['cb0_tables'][0], ARENA_OFF['cb0_tables'][1])
+    priv = PTE_PRIV_RW_WB if coherent else PTE_PRIV_RW_NC
     leaf = PTE_UNPRIV_RW_WB if coherent else PTE_UNPRIV_RW_NC
-    pt.map(CP_SQE_VA, arena_base + ARENA_OFF['cp_sqe'][0], ARENA_OFF['cp_sqe'][1], leaf)
-    pt.map(CP_RB_VA, arena_base + ARENA_OFF['cp_rb'][0], ARENA_OFF['cp_rb'][1], leaf)
-    pt.map(CP_MEMPTRS_VA, arena_base + ARENA_OFF['cp_memptrs'][0], ARENA_OFF['cp_memptrs'][1], leaf)
+    pt.map(CP_SQE_VA, arena_base + ARENA_OFF['cp_sqe'][0], ARENA_OFF['cp_sqe'][1], priv)
+    pt.map(CP_RB_VA, arena_base + ARENA_OFF['cp_rb'][0], ARENA_OFF['cp_rb'][1], priv)
+    pt.map(CP_MEMPTRS_VA, arena_base + ARENA_OFF['cp_memptrs'][0], ARENA_OFF['cp_memptrs'][1], priv)
     if include_copy:
         pt.map(CP_COPY_SRC_VA, arena_base + ARENA_OFF['copy_src'][0], ARENA_OFF['copy_src'][1], leaf)
         pt.map(CP_COPY_DST_VA, arena_base + ARENA_OFF['copy_dst'][0], ARENA_OFF['copy_dst'][1], leaf)
@@ -895,9 +906,18 @@ def _ring_submit(s: SP11Session, rb_pa: int, wptr: int, words: list[int], ring_d
 def cmd_up(s: SP11Session, out: dict, args) -> dict:
     """E2-E6 full bring-up. Optionally writes q1n1-adreno-adopt-v1 JSON for monitor adoption."""
     info = s.p.bootinfo()
-    arena_base = info['heap_base']
-    if info['heap_size'] < ARENA_MIN_SIZE:
-        raise SP11Error(f'heap_size {info["heap_size"]:#x} < required {ARENA_MIN_SIZE:#x}')
+    if getattr(args, 'arena', None):
+        arena_base = int(str(args.arena), 0)
+        if arena_base & 0xFFFFF:
+            raise Refused(f'--arena {arena_base:#x} must be 1 MiB aligned')
+        arena_size = ARENA_ADOPT_SIZE
+        pool_off, pool_size = ARENA_ADOPT_POOL
+    else:
+        arena_base = info['heap_base']
+        arena_size = ARENA_MIN_SIZE
+        pool_off, pool_size = ARENA_OFF['snap_smmu']
+        if info['heap_size'] < ARENA_MIN_SIZE:
+            raise SP11Error(f'heap_size {info["heap_size"]:#x} < required {ARENA_MIN_SIZE:#x}')
     temps = read_tsens3_gpu(s)
     if temps and max(temps) > args.max_temp:
         raise Refused(f'TSENS3 GPU temp {max(temps)} C exceeds ceiling {args.max_temp} C')
@@ -954,7 +974,19 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     s.dc_cvac(arena_base + ARENA_OFF['cb1_tables'][0], len(cb1_img))
     _smmu_program_cb(s, GMU_CB, cb1_pt.root, [(GMU_SMR, GMU_SID)])
 
-    # RSCC A740 seqmem (0x03D50550..+0x10; NEVER touches 0x0B28xxxx)
+    # RSCC A740 handshake + seqmem (0x03D50010..0x03D50560; NEVER touches 0x0B28xxxx)
+    s.wr32(RSCC_BASE + 0x0004 * 4, 1 << 24)     # GPU_RSCC_RSC_STATUS0_DRV0: disable SDE clock gating
+    s.wr32(RSCC_BASE + 0x000B * 4, 0x00000001)  # RSCC_PDC_SLAVE_ID_DRV0
+    s.wr32(RSCC_BASE + 0x000E * 4, 0x00000000)  # RSCC_HIDDEN_TCS_CMD0_DATA
+    s.wr32(RSCC_BASE + 0x000D * 4, 0x00000000)  # RSCC_HIDDEN_TCS_CMD0_ADDR
+    s.wr32(RSCC_BASE + 0x0010 * 4, 0x00000000)  # RSCC_HIDDEN_TCS_CMD0_DATA + 2
+    s.wr32(RSCC_BASE + 0x000F * 4, 0x00000000)  # RSCC_HIDDEN_TCS_CMD0_ADDR + 2
+    s.wr32(RSCC_BASE + 0x0012 * 4, 0x80000021)  # RSCC_HIDDEN_TCS_CMD0_DATA + 4 (A740/X1E)
+    s.wr32(RSCC_BASE + 0x0011 * 4, 0x00000000)  # RSCC_HIDDEN_TCS_CMD0_ADDR + 4
+    s.wr32(RSCC_BASE + 0x0100 * 4, 0x00000000)  # RSCC_OVERRIDE_START_ADDR
+    s.wr32(RSCC_BASE + 0x0008 * 4, 0x00004520)  # RSCC_PDC_SEQ_START_ADDR
+    s.wr32(RSCC_BASE + 0x0009 * 4, 0x00004510)  # RSCC_PDC_MATCH_VALUE_LO
+    s.wr32(RSCC_BASE + 0x000A * 4, 0x00004514)  # RSCC_PDC_MATCH_VALUE_HI
     for i, w in enumerate(RSCC_A740_SEQMEM):
         s.wr32(RSCC_SEQ_MEM_0 + 4 * i, w)
 
@@ -967,6 +999,8 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     hfi_pa = arena_base + ARENA_OFF['gmu_hfi'][0]
     log_pa = arena_base + ARENA_OFF['gmu_log'][0]
     s.writemem(log_pa, b'\x00' * ARENA_OFF['gmu_log'][1])
+    s.writemem(arena_base + ARENA_OFF['gmu_dummy'][0], b'\x00' * ARENA_OFF['gmu_dummy'][1])
+    s.dc_cvac(arena_base + ARENA_OFF['gmu_dummy'][0], ARENA_OFF['gmu_dummy'][1])
     s.writemem(hfi_pa, b'\x00' * ARENA_OFF['gmu_hfi'][1])
     s.writemem(hfi_pa, build_hfi_table_image(GMU_HFI_VA))
     for blk in parse_gmu_fw(gmu_fw):
@@ -976,8 +1010,8 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
         if 0x0 <= addr < GMU_TCM_SIZE:
             for i in range(0, len(data), 4):
                 s.wr32(GMU_ITCM_BASE + addr + i, struct.unpack_from('<I', data, i)[0])
-        elif 0x40000 <= addr < 0x40000 + GMU_TCM_SIZE:
-            off = addr - 0x40000
+        elif 0x10004000 <= addr < 0x10004000 + GMU_TCM_SIZE:
+            off = addr - 0x10004000
             for i in range(0, len(data), 4):
                 s.wr32(GMU_DTCM_BASE + off + i, struct.unpack_from('<I', data, i)[0])
         elif GMU_ICACHE_VA <= addr < GMU_ICACHE_VA + ARENA_OFF['gmu_icache'][1]:
@@ -1072,13 +1106,13 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     if args.adopt:
         record = {
             'schema': ADOPT_SCHEMA, 'ready': True, 'chip_id': CHIP_ID,
-            'stage_generation': info['stage_generation'], 'gicd': info['gic_distributor'],
-            'arena': {'base': arena_base, 'size': ARENA_MIN_SIZE},
+            'stage_generation': info['stage_generation'], 'gicd': info.get('gic_distributor') or 0x17000000,
+            'arena': {'base': arena_base, 'size': arena_size},
             'cb0': {'ttbr0': cb0_pt.root, 'tcr': CB_TCR_T0SZ32, 'sctlr': CB_SCTLR_VAL},
             'ring': {'pa': rb_pa, 'va': CP_RB_VA, 'dwords': rb_dwords, 'wptr': wptr},
             'memptrs': {'pa': memptrs_pa, 'va': CP_MEMPTRS_VA},
             'fence': {'pa': memptrs_pa + MONITOR_FENCE_OFF, 'va': CP_MEMPTRS_VA + MONITOR_FENCE_OFF},
-            'pool': {'pa': arena_base + ARENA_OFF['snap_smmu'][0], 'size': ARENA_OFF['snap_smmu'][1]},
+            'pool': {'pa': arena_base + pool_off, 'size': pool_size},
             'tz_init_done': False, 'gmu_pwr_clk_status': gx_status,
         }
         Path(args.adopt).write_text(json.dumps(record, indent=1) + '\n')
@@ -1101,7 +1135,12 @@ def cmd_memcpy(s: SP11Session, out: dict, args) -> dict:
     for sz in sizes:
         build_cp_memcpy(CP_COPY_SRC_VA, CP_COPY_DST_VA, sz)   # validate ceiling before touching HW
     info = s.p.bootinfo()
-    arena_base = info['heap_base']
+    if getattr(args, 'arena', None):
+        arena_base = int(str(args.arena), 0)
+    else:
+        cb1_pa = (s.rd32(SMMU_CB_BASE + GMU_CB * 0x1000 + SMMU_CB_TTBR0) |
+                  (s.rd32(SMMU_CB_BASE + GMU_CB * 0x1000 + SMMU_CB_TTBR0_HI) << 32)) & PTE_ADDR_MASK
+        arena_base = cb1_pa or info['heap_base']
     rb_pa = arena_base + ARENA_OFF['cp_rb'][0]
     rb_dwords = ARENA_OFF['cp_rb'][1] // 4
     src_pa = arena_base + ARENA_OFF['copy_src'][0]
@@ -1132,15 +1171,20 @@ def cmd_memcpy(s: SP11Session, out: dict, args) -> dict:
     return out
 
 
-def cmd_quiesce(s: SP11Session, out: dict, _args) -> dict:
+def cmd_quiesce(s: SP11Session, out: dict, args) -> dict:
     """Clean reverse-order quiesce. NEVER writes GBIF_HALT=1 before HFI PREPARE_SLUMBER!"""
     info = s.p.bootinfo()
-    arena_base = info['heap_base']
-    hfi_pa = arena_base + ARENA_OFF['gmu_hfi'][0]
     steps = []
 
     cx_hw = s.rd32(GPU_CC_CX_GDS_HW_CTRL)
     if cx_hw & GDSC_PWR_ON:
+        if getattr(args, 'arena', None):
+            arena_base = int(str(args.arena), 0)
+        else:
+            cb1_pa = (s.rd32(SMMU_CB_BASE + GMU_CB * 0x1000 + SMMU_CB_TTBR0) |
+                      (s.rd32(SMMU_CB_BASE + GMU_CB * 0x1000 + SMMU_CB_TTBR0_HI) << 32)) & PTE_ADDR_MASK
+            arena_base = cb1_pa or info['heap_base']
+        hfi_pa = arena_base + ARENA_OFF['gmu_hfi'][0]
         gx_on = (s.rd32(GMU_SPTPRAC_PWR_CLK_STATUS) & 0x3) == 0
         if gx_on:
             # 1. Halt SQE cleanly before clearing OOB
@@ -1197,11 +1241,14 @@ def build_parser() -> argparse.ArgumentParser:
     up = sub.add_parser('up', help='E2-E6 full bring-up (+ optional --adopt record)')
     up.add_argument('--fw-dir', default='downloads/firmware', help='directory holding gen70500_gmu.bin and gen70500_sqe.fw')
     up.add_argument('--adopt', help='write q1n1-adreno-adopt-v1 JSON record for Snapintosh monitor adoption')
+    up.add_argument('--arena', help='1 MiB-aligned 16 MiB conventional-RAM arena PA for monitor adoption (default: 4 MiB heap)')
     up.add_argument('--max-temp', type=float, default=DEFAULT_MAX_TEMP_C, help='TSENS3 GPU abort ceiling (C)')
     mc = sub.add_parser('memcpy', help='CP_MEMCPY self-test ladder (strictly <= 1 MiB)')
     mc.add_argument('--sizes', default='4K,64K,256K,512K,1M', help='comma-separated sizes (each <= 1M)')
     mc.add_argument('--coherency', action='store_true', help='skip explicit CPU cache maint (U10 coherency test)')
-    sub.add_parser('quiesce', help='clean reverse-order GPU quiesce (PREPARE_SLUMBER before any halt)')
+    mc.add_argument('--arena', help='optional arena PA (default: auto-read from CB1 TTBR0 or heap)')
+    q = sub.add_parser('quiesce', help='clean reverse-order GPU quiesce (PREPARE_SLUMBER before any halt)')
+    q.add_argument('--arena', help='optional arena PA (default: auto-read from CB1 TTBR0 or heap)')
     return p
 
 
