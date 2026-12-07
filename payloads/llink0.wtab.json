@@ -1,0 +1,39 @@
+{
+  "spdx": "SPDX-License-Identifier: MIT",
+  "name": "LLINK0",
+  "flags": ["restore_at_end"],
+  "pause_s": 8,
+  "allowed_windows": [
+    {"name": "APPS_SMMU", "base": "0x15000000", "size": "0x100000"}
+  ],
+  "rows": [
+    {
+      "tag": "SMR3", "step": 0, "addr": "0x1500080c", "found": ["0xffffffff", "0x80001420"],
+      "readback": {"addr": "0x1500080c", "mask": "0xffffffff", "value": "0x80001420", "timeout_us": 200, "settle_us": 1},
+      "why": "stream-match entry 3 must still be valid and match stream id 0x1420, the iommus stream of usb_1_ss0, with mask 0: the entry whose S2CR the next row changes belongs to this controller and to no other master",
+      "source": "Linux arm-smmu.h:100-103 (GR0_SMR, SMR_VALID, SMR_MASK, SMR_ID); hamoa.dtsi:5307 (usb_1_ss0 iommus 0x1420 0x0); boot 38 page SM3=0X80001420",
+      "label": "OBSERVED"
+    },
+    {
+      "tag": "S2CR3", "step": 1, "addr": "0x15000c0c", "mask": "0x30000", "value": "0x10000",
+      "found": ["0xffffffff", "0x00000003"],
+      "readback": {"addr": "0x15000c0c", "mask": "0x30000", "value": "0x10000", "timeout_us": 200, "settle_us": 1},
+      "after_us": 1,
+      "undo": {
+        "kind": "restore", "after_us": 1, "timeout_us": 200,
+        "readback": {"addr": "0x15000c0c", "mask": "0x30000", "value": "0"}
+      },
+      "rmw": "S2CR is a plain read/write configuration register with no write-one-to-clear bit: Linux stores the whole word with a type, a privilege configuration and a context bank index (arm_smmu_write_s2cr); only TYPE (bits 17:16) changes here and CBNDX stays 3",
+      "effect": "UNKNOWN on this unit: stream 0x1420 stops going through context bank 3 (nested, stage 1 off, stage 2 not ours) and its DMA is no longer translated (INFERRED from the architecture: type BYPASS passes the transaction on with the input address as the output address). Only stream match entry 3 is changed; entries 4 and 5, which also name bank 3, and the bank itself are not touched. Whether the unit lets EL2 write this register (a protection unit may answer with an error) is UNKNOWN",
+      "why": "the most probable cause of the screen going off at the first USBCMD.RS of boots 15 to 19 is the xHC's first DMA meeting the stream's translation context; this row removes the translation for the one stream of the controller under test. Found value 3 is TYPE translate with CBNDX 3, read on the unit in boots 5, 18A and 38",
+      "source": "Linux arm-smmu.h:105-120 (GR0_S2CR, S2CR_TYPE, TRANS 0, BYPASS 1), arm-smmu.c:961-975 (arm_smmu_write_s2cr); boot 38 page SC3=0X3",
+      "label": "INFERRED"
+    }
+  ],
+  "note": {
+    "hang": "If the page stops on the W line of S2CR3 or on the line before it, the SMMU's page did not answer a store or a read: wait 60 s, hold the power button until the panel is dark, wait 10 s, power on. Nothing else was written before it but the words of the table's own rows.",
+    "reads": "the payload reads the SMMU's SMR, S2CR and fault words (all read on the unit in boots 5, 18A and 38) and the controller's words (boot 38)",
+    "unknown": "Whether EL2 may write S2CR on this unit; whether stream 0x1420 then reaches RAM; whether the runner classifies the SMMU's page as Device (its WTAB ATTR line is the evidence).",
+    "after": "RESTORED when the run ends without a reset; a reset (the liveness witness after the run bit) returns every register to its power-on state."
+  }
+}

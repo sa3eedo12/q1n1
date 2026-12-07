@@ -484,7 +484,8 @@ endif
 # The payload runner image and the payloads themselves (see the PAYLOAD block above). The payloads are
 # bare-metal ELF files linked at 0 and flattened; they do not need SP11 and are built by `payloads` whatever
 # PAYLOAD is. `make PAYLOAD=1 all` builds the normal artefacts beside both.
-PAYLOAD_SRCS := $(sort $(wildcard payloads/*.c))
+# The ladder payload (payloads/llink*.c) has its own target below and is not one of the payloads of this list.
+PAYLOAD_SRCS := $(filter-out payloads/llink%.c,$(sort $(wildcard payloads/*.c)))
 # The xHCI S1 payload (docs/SP11-PAYLOAD-XHCI.md) is several sources, the parts payloads/xhci*.c, linked once per controller so that the
 # manifest names the controller by file name: xhci0.bin for usb_1_ss0 and xhci1.bin for usb_1_ss1. There is no xhci.bin and no xhci-io.bin.
 # Like every other payload it is found by wildcard: the two binaries are planned only where payloads/xhci.c is, so that a tree without the
@@ -531,6 +532,24 @@ $(OUT)/payloads/xhci1.elf: $(OUT)/payloads/start.o $(XHCI_S1_OBJS1) payloads/pay
 $(OUT)/payloads/start.o: payloads/start.S
 	@mkdir -p $(OUT)/payloads
 	$(CC) $(PAYLOAD_CFLAGS) -c $< -o $@
+
+# The live-link ladder (docs/SP11-PAYLOAD-LLINK.md): payloads/llink.c is one translation unit that includes the parts of the xhci payload and payloads/llink-xhc.c,
+# built once per controller (llink0.bin: usb_1_ss0, llink1.bin: usb_1_ss1) for the write-table runner. It has its own target and is not part of `payloads`, so that the images of
+# `make payloads` and its plan are what they were without it.
+LLINK_HEADERS := $(XHCI_S1_HEADERS) payloads/llink-priv.h payloads/llink-xhc.c payloads/llink0-table.h payloads/llink1-table.h platform/uefi/sp11-payload-wtab-abi.h \
+    payloads/payload-wtab.h $(addprefix payloads/,$(addsuffix .c,xhci-io xhci-text xhci-map xhci-smmu xhci-ctl))
+LLINK_BINS := $(if $(wildcard payloads/llink.c),$(OUT)/payloads/llink0.bin $(OUT)/payloads/llink1.bin)
+
+.PHONY: llink-payloads
+llink-payloads: $(LLINK_BINS)
+
+$(OUT)/payloads/llink0.o: payloads/llink.c $(LLINK_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(PAYLOAD_CFLAGS) -DXHCI_S1_CONTROLLER=0 -c $< -o $@
+
+$(OUT)/payloads/llink1.o: payloads/llink.c $(LLINK_HEADERS)
+	@mkdir -p $(@D)
+	$(CC) $(PAYLOAD_CFLAGS) -DXHCI_S1_CONTROLLER=1 -c $< -o $@
 
 $(OUT)/payloads/%.elf: $(OUT)/payloads/start.o $(OUT)/payloads/%.o payloads/payload.ld
 	$(LLD) $(PAYLOAD_LDFLAGS) -T payloads/payload.ld -o $@ $(OUT)/payloads/start.o $(OUT)/payloads/$*.o

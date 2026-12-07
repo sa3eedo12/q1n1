@@ -38,7 +38,7 @@ def changed_since(base_commit, *paths, root=ROOT):
     """The tracked and untracked files below `paths` that differ from `base_commit`, without the files of the newer payloads."""
     names = set(run(['git', 'diff', '--name-only', base_commit, '--', *paths], cwd=root).stdout.split())
     names |= set(run(['git', 'ls-files', '--others', '--exclude-standard', '--', *paths], cwd=root).stdout.split())
-    own = {part for stem in newer_payloads(base_commit, root) for part in (stem, f'{stem}-regs', f'{stem}-table')}
+    own = {part for stem in newer_payloads(base_commit, root) for part in (stem, f'{stem}-regs', f'{stem}-table', f'{stem}-priv', f'{stem}0', f'{stem}1', f'{stem}0-table', f'{stem}1-table')}
     return {name for name in names if not (name.startswith('payloads/') and Path(name).name.split('.')[0] in own)}
 
 
