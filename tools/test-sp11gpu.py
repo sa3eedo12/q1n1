@@ -31,11 +31,11 @@ def make_fake_cmd_db() -> bytes:
         (b'ACV', 0x50068, struct.pack('<IHB', 1, 1, 2)),
         (b'CN0', 0x50010, struct.pack('<IHB', 1000, 8, 3)),
     ]
-    base = 16 + 8 * 16
+    base = 8 + 8 * 16 + 8
     hdr_cur = 0
     dat_cur = 0x1000
     for list_idx, (slv_id, entries) in enumerate(((3, arc_entries), (5, bcm_entries))):
-        struct.pack_into('<HHIHHH', buf, 16 + list_idx * 16, slv_id, hdr_cur, dat_cur, len(entries), 1, 0)
+        struct.pack_into('<HHHHH6x', buf, 8 + list_idx * 16, slv_id, hdr_cur, dat_cur, len(entries), 1)
         aux_off = 0
         for name, addr, aux in entries:
             struct.pack_into('<8sIIIHH', buf, base + hdr_cur, name.ljust(8, b'\x00'), 0, 0, addr, len(aux), aux_off)
@@ -219,6 +219,10 @@ class TestSP11GPU(unittest.TestCase):
         self.assertEqual(S.QFPROM_SPEED_BIN_PA, 0x221C8118)
         self.assertEqual(S.GCC_PROC_VOTE_ENA, 0x00152000)
         self.assertEqual(S.GPU_CC_PLL1_BASE, 0x03D91000)
+        self.assertEqual(S.GPU_CC_PLL1_OPMODE, 0x03D91004)
+        self.assertEqual(S.GPU_CC_PLL1_L_VAL, 0x03D91010)
+        self.assertEqual(S.GPU_CC_PLL1_USER_CTL, 0x03D91018)
+        self.assertEqual(S.GPU_CC_PLL1_CONFIG_CTL, 0x03D91020)
         self.assertEqual(S.GPU_CC_CX_GDSCR, 0x03D99108)
         self.assertEqual(S.GPU_CC_CX_GDS_HW_CTRL, 0x03D9953C)
         self.assertEqual(S.GPU_CC_GMU_RCG_CMD, 0x03D99318)

@@ -72,26 +72,35 @@ GCC_GPU_MEMNOC_GFX_CBCR = 0x00171010
 GCC_GPU_SNOC_DVM_GFX_CBCR = 0x00171018
 GCC_DDRSS_GPU_AXI_CBCR = 0x0017115C
 
-# GPUCC (0x03D90000)
+# GPUCC (0x03D90000) — LUCID_OLE offsets per Linux clk-alpha-pll.c
 GPU_CC_PLL1_BASE = 0x03D91000                # LUCID_OLE 440 MHz
 GPU_CC_PLL1_MODE = GPU_CC_PLL1_BASE + 0x00
-GPU_CC_PLL1_L_VAL = GPU_CC_PLL1_BASE + 0x04
-GPU_CC_PLL1_ALPHA_VAL = GPU_CC_PLL1_BASE + 0x08
-GPU_CC_PLL1_USER_CTL = GPU_CC_PLL1_BASE + 0x0C
-GPU_CC_PLL1_USER_CTL_U = GPU_CC_PLL1_BASE + 0x10
-GPU_CC_PLL1_CONFIG_CTL = GPU_CC_PLL1_BASE + 0x18
-GPU_CC_PLL1_CONFIG_CTL_U = GPU_CC_PLL1_BASE + 0x1C
-GPU_CC_PLL1_CONFIG_CTL_U1 = GPU_CC_PLL1_BASE + 0x20
-GPU_CC_PLL1_OPMODE = GPU_CC_PLL1_BASE + 0x38
-GPU_CC_PLL1_STATE = GPU_CC_PLL1_BASE + 0x3C
+GPU_CC_PLL1_OPMODE = GPU_CC_PLL1_BASE + 0x04
+GPU_CC_PLL1_STATE = GPU_CC_PLL1_BASE + 0x08
+GPU_CC_PLL1_STATUS = GPU_CC_PLL1_BASE + 0x0C
+GPU_CC_PLL1_L_VAL = GPU_CC_PLL1_BASE + 0x10
+GPU_CC_PLL1_ALPHA_VAL = GPU_CC_PLL1_BASE + 0x14
+GPU_CC_PLL1_USER_CTL = GPU_CC_PLL1_BASE + 0x18
+GPU_CC_PLL1_USER_CTL_U = GPU_CC_PLL1_BASE + 0x1C
+GPU_CC_PLL1_CONFIG_CTL = GPU_CC_PLL1_BASE + 0x20
+GPU_CC_PLL1_CONFIG_CTL_U = GPU_CC_PLL1_BASE + 0x24
+GPU_CC_PLL1_CONFIG_CTL_U1 = GPU_CC_PLL1_BASE + 0x28
+GPU_CC_PLL1_TEST_CTL = GPU_CC_PLL1_BASE + 0x2C
+GPU_CC_PLL1_TEST_CTL_U = GPU_CC_PLL1_BASE + 0x30
+GPU_CC_PLL1_TEST_CTL_U1 = GPU_CC_PLL1_BASE + 0x34
+GPU_CC_PLL1_TEST_CTL_U2 = GPU_CC_PLL1_BASE + 0x38
 
 PLL1_L_VAL_440MHZ = 0x44440016               # Boot 40 E3a: 440 MHz (LNX gpucc-x1e80100.c)
 PLL1_ALPHA_440MHZ = 0x0000EAAA
 PLL1_USER_CTL_VAL = 0x00000007
-PLL1_USER_CTL_U_VAL = 0x00000002
+PLL1_USER_CTL_U_VAL = 0x00000005
 PLL1_CONFIG_CTL_VAL = 0x20485699
 PLL1_CONFIG_CTL_U_VAL = 0x00182261
 PLL1_CONFIG_CTL_U1_VAL = 0x82AA299C
+PLL1_TEST_CTL_VAL = 0x00000000
+PLL1_TEST_CTL_U_VAL = 0x00000003
+PLL1_TEST_CTL_U1_VAL = 0x00009000
+PLL1_TEST_CTL_U2_VAL = 0x00000034
 PLL_MODE_OUTCTRL = 1 << 0
 PLL_MODE_RESET_N = 1 << 2
 PLL_MODE_LOCK_DET = 1 << 31
@@ -687,13 +696,16 @@ def parse_cmd_db(blob: bytes) -> dict:
     if magic != CMD_DB_MAGIC:
         raise SP11Error(f'bad cmd-db magic {magic:#010x} (expected {CMD_DB_MAGIC:#010x})')
     out: dict[str, dict] = {'_version': ver, '_magic': hx(magic)}
-    # 8 resource-list headers at offset 16 (each 24 bytes: slv_id, header_offset, data_offset, cnt, ver, reserved)
+    # struct cmd_db_header (drivers/soc/qcom/cmd-db.c): version(4), magic(4),
+    # rsc_hdr[8] at offset 8 (each 16B: slv_id, hdr_off, data_off, cnt, ver, res[3]),
+    # checksum(4) at 136, reserved(4) at 140, data[] at 144 (0x90).
+    data_start = 8 + 8 * 16 + 8
     for h in range(8):
-        slv_id, hdr_off, data_off, cnt, _v, _r = struct.unpack_from('<HHIHHH', blob, 16 + h * 16)
+        slv_id, hdr_off, data_off, cnt, _v = struct.unpack_from('<HHHHH6x', blob, 8 + h * 16)
         if not slv_id or not cnt:
             continue
-        base_hdr = 16 + 8 * 16 + hdr_off
-        base_dat = 16 + 8 * 16 + data_off
+        base_hdr = data_start + hdr_off
+        base_dat = data_start + data_off
         for i in range(cnt):
             off = base_hdr + i * 24
             if off + 24 > len(blob):
@@ -895,6 +907,15 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     if len(sqe_fw) <= 4:
         raise SP11Error('gen70500_sqe.fw too small')
     cmd_db = parse_cmd_db(s.readmem(CMD_DB_PA, CMD_DB_SIZE))
+    # Pre-build and validate all HFI payloads before mutating any hardware register
+    # so a malformed cmd-db never leaves GMU running without HFI start.
+    hfi_msgs = (
+        build_perf_table_a7xx(cmd_db, seq=1),
+        build_bw_table_a7xx(cmd_db, seq=2),
+        build_core_fw_start(seq=3),
+        build_hfi_start(seq=4),
+        build_gx_bw_perf_vote(seq=5, perf_idx=1, bw_idx=1),
+    )
     qf = s.rd32(QFPROM_SPEED_BIN_PA)
     _, speed_bin = decode_speed_bin(qf)
 
@@ -906,11 +927,17 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     # E3a: GCC vote + PLL1 440 MHz + GMU 220 MHz + HUB 200 MHz
     gcc_vote = s.rd32(GCC_PROC_VOTE_ENA)
     s.wr32(GCC_PROC_VOTE_ENA, gcc_vote | GCC_VOTE_GPLL0_CPH)
+    s.wr32(GPU_CC_PLL1_MODE, 0)
+    s.wr32(GPU_CC_PLL1_OPMODE, PLL_OPMODE_STANDBY)
     s.wr32(GPU_CC_PLL1_L_VAL, PLL1_L_VAL_440MHZ)
     s.wr32(GPU_CC_PLL1_ALPHA_VAL, PLL1_ALPHA_440MHZ)
     s.wr32(GPU_CC_PLL1_CONFIG_CTL, PLL1_CONFIG_CTL_VAL)
     s.wr32(GPU_CC_PLL1_CONFIG_CTL_U, PLL1_CONFIG_CTL_U_VAL)
     s.wr32(GPU_CC_PLL1_CONFIG_CTL_U1, PLL1_CONFIG_CTL_U1_VAL)
+    s.wr32(GPU_CC_PLL1_TEST_CTL, PLL1_TEST_CTL_VAL)
+    s.wr32(GPU_CC_PLL1_TEST_CTL_U, PLL1_TEST_CTL_U_VAL)
+    s.wr32(GPU_CC_PLL1_TEST_CTL_U1, PLL1_TEST_CTL_U1_VAL)
+    s.wr32(GPU_CC_PLL1_TEST_CTL_U2, PLL1_TEST_CTL_U2_VAL)
     s.wr32(GPU_CC_PLL1_USER_CTL, PLL1_USER_CTL_VAL)
     s.wr32(GPU_CC_PLL1_USER_CTL_U, PLL1_USER_CTL_U_VAL)
     s.wr32(GPU_CC_PLL1_MODE, PLL_MODE_RESET_N)
@@ -978,13 +1005,7 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     s.wr32(GMU_HFI_CTRL_INIT, 1)
     s.poll32(GMU_HFI_CTRL_STATUS, 1, 1, timeout_s=1.0)
     hfi_acks = []
-    for msg in (
-        build_perf_table_a7xx(cmd_db, seq=1),
-        build_bw_table_a7xx(cmd_db, seq=2),
-        build_core_fw_start(seq=3),
-        build_hfi_start(seq=4),
-        build_gx_bw_perf_vote(seq=5, perf_idx=1, bw_idx=1),
-    ):
+    for msg in hfi_msgs:
         hfi_acks.append([hx(w) for w in _hfi_send(s, hfi_pa, msg)])
 
     # E5: OOB_GPU_SET -> GX ON
