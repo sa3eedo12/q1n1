@@ -35,6 +35,7 @@
 
 #include "qcom-dwc3.h"
 #include "q1n1-proxy.h"
+#include "sp11-payload-abi.h"
 
 #define SP11_CDC_DWC3_BASE UINT64_C(0x0a600000)
 #define SP11_CDC_QSCRATCH_BASE UINT64_C(0x0a6f8800)
@@ -54,6 +55,23 @@
  * within 120 s, or stays idle for 600 s after the last proxy request. */
 #define SP11_CDC_CONNECT_TIMEOUT_S 120u
 #define SP11_CDC_IDLE_TIMEOUT_S 600u
+
+/* Executable EFI_LOADER_CODE stage buffer allocated pre-EBS and declared to
+ * slbounce so uploaded EL2 payloads (SNAPMON.BIN / SNAPREP.BIN / monitors) run
+ * from verified executable memory. */
+#define SP11_CDC_STAGE_BYTES (4u << 20)
+
+/* Payload launch extension published right after struct q1n1_bootinfo in
+ * Q1N1-CDC.EFI only (bootinfo.size == 72 * 8). Keeps q1n1-bootinfo.h unchanged. */
+#define SP11_CDC_LAUNCH_EXT_MAGIC UINT64_C(0x3148434c31315053)   /* "SP11LCH1" */
+#define SP11_CDC_LAUNCH_STATE_MAGIC UINT64_C(0x3154534c31315053) /* "SP11LST1" */
+#define SP11_CDC_LAUNCH_VERSION 1u
+#define SP11_CDC_LOG_BYTES (16u * 1024u)
+#define SP11_CDC_MIN_STACK_BYTES (16u * 1024u)
+
+/* Flags for sp11_cdc_launch_call(args_pa, flags). */
+#define SP11_CDC_LAUNCH_QUIET_FB 1u   /* capture ops.puts to RAM log only */
+#define SP11_CDC_LAUNCH_APPEND_LOG 2u /* keep previous RAM log bytes */
 
 enum {
     SP11_CDC_OK = 0,
@@ -109,5 +127,27 @@ int sp11_cdc_timed_out(const struct sp11_cdc *c);
 uint64_t sp11_cdc_remaining_s(const struct sp11_cdc *c);
 const char *sp11_cdc_error_name(int err);
 const char *sp11_cdc_link_state_name(uint32_t link_state);
+
+struct sp11_cdc_launch_state {
+    uint64_t magic, version, size;
+    uint64_t log_base, log_size, log_len;
+    uint64_t lines, dropped, loads, faults, refused;
+    uint64_t stack_ok, last_entry, last_return, calls;
+    uint64_t ops_puts, ops_hex, ops_load32, ops_counter;
+};
+_Static_assert(sizeof(struct sp11_cdc_launch_state) == 19 * 8, "sp11_cdc_launch_state layout");
+
+struct sp11_cdc_launch_env {
+    struct sp11_cdc *cdc;
+    uint64_t stage_base, stage_size;
+    void (*sync_code)(uint64_t base, uint64_t bytes);
+    uint64_t (*call)(uint64_t entry, const void *args, uint64_t stack_top);
+};
+
+void sp11_cdc_launch_init(const struct sp11_cdc_launch_env *env);
+const struct sp11_cdc_launch_state *sp11_cdc_launch_state(void);
+uint64_t sp11_cdc_launch_call(uint64_t args_pa, uint64_t flags);
+uint64_t sp11_cdc_payload_trampoline(uint64_t entry, const void *args, uint64_t stack_top);
+void sp11_cdc_payload_sync_code(uint64_t base, uint64_t bytes);
 
 #endif /* Q1N1_SP11_CDC_PROXY */

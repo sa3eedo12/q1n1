@@ -128,12 +128,63 @@ static int ops_attr(void *ctx, uint64_t addr) { (void)ctx; (void)addr; return !b
 static uint64_t ops_ticks(void *ctx) { (void)ctx; return fake_ticks; }
 static uint64_t ops_hz(void *ctx) { (void)ctx; return FAKE_HZ; }
 static void ops_delay(void *ctx, uint64_t us) { (void)ctx; qdwc3_delay_us(us); }
-static void ops_log(void *ctx, const char *line) { (void)ctx; (void)line; }
+static int ops_log_calls;
+static void ops_log(void *ctx, const char *line) { (void)ctx; (void)line; ops_log_calls++; }
 
 static const struct sp11_cdc_ops test_ops = {
     .ctx = NULL, .rd32 = ops_rd32, .wr32 = ops_wr32, .is_device_mapped = ops_attr,
     .now_ticks = ops_ticks, .hz = ops_hz, .delay_us = ops_delay, .log = ops_log, .on_status = NULL,
 };
+
+static uint64_t sync_called_base, sync_called_bytes;
+static void fake_sync_code(uint64_t base, uint64_t bytes)
+{
+    sync_called_base = base;
+    sync_called_bytes = bytes;
+}
+
+static int fake_payload_mode;
+static uint64_t fake_payload_call(uint64_t entry, const void *raw_args, uint64_t stack_top)
+{
+    (void)entry;
+    const struct q1n1_payload_args *a = (const struct q1n1_payload_args *)raw_args;
+    assert(stack_top == a->stack_base + a->stack_size);
+    assert(a->ops.puts && a->ops.hex && a->ops.load32 && a->ops.counter);
+
+    if (fake_payload_mode == 0) {
+        char buf[32];
+        uint32_t hlen = a->ops.hex(buf, sizeof(buf), 0x1a2b);
+        assert(hlen == 6 && strcmp(buf, "0X1A2B") == 0);
+        assert(a->ops.hex(buf, sizeof(buf), 0) == 3 && strcmp(buf, "0X0") == 0);
+        assert(a->ops.hex(buf, 4, 0x1234) == 3 && strcmp(buf, "0X1") == 0);
+        a->ops.puts("hello sp11! test=0x1a2b");
+        assert(a->ops.counter() == fake_ticks);
+        /* Valid load32 into payload stack. */
+        uint32_t *slot = (uint32_t *)(uintptr_t)(a->stack_base + 128);
+        *slot = 0;
+        assert(a->ops.load32(BASE + 0xc120u, slot) == Q1N1_PAYLOAD_LOAD_OK);
+        assert(*slot == 0x33313130u);
+        /* Negative load32 checks: NULL, misaligned, outside stack. */
+        uint32_t outside = 0;
+        assert(a->ops.load32(BASE, NULL) == Q1N1_PAYLOAD_LOAD_E_PARAM);
+        assert(a->ops.load32(BASE + 1, slot) == Q1N1_PAYLOAD_LOAD_E_ALIGN);
+        assert(a->ops.load32(BASE, &outside) == Q1N1_PAYLOAD_LOAD_E_OUT);
+        /* Simulate a 110 s monitor run before returning. */
+        fake_ticks += 110ULL * FAKE_HZ;
+        return 0x55aaULL;
+    }
+    if (fake_payload_mode == 1) {
+        /* Deliberately smash the low-end stack guard word. */
+        *(volatile uint64_t *)(uintptr_t)a->stack_base = 0xdeadbeefULL;
+        a->ops.puts("smashed");
+        return 0;
+    }
+    /* Mode 2: fill the 16 KiB log buffer to verify truncation + dropped counter. */
+    for (unsigned i = 0; i < 300; i++) {
+        a->ops.puts("01234567890123456789012345678901234567890123456789012345678901234567890123456789");
+    }
+    return 0;
+}
 
 /* Platform hooks for q1n1-proxy.c. */
 uint64_t q1n1_platform_ticks(void) { return fake_ticks; }
@@ -464,6 +515,83 @@ int main(void)
     assert(u0_regs[0xc70c / 4] & (1u << 22)); /* DEVCTRLHLT */
     sp11_cdc_stop(&cdc); /* second call is a no-op */
     assert(!u1_touches);
+    checks++;
+
+    /* 11. Payload launch helper: stage bounds, ABI validation, ops, log capture,
+     *     quiet/append flags, stack guard overflow detection, and watchdog refresh. */
+    reset_hw();
+    assert(sp11_cdc_start(&cdc, &test_ops, BASE, QS, SMMU, arena, QDWC3_ARENA_SIZE) == SP11_CDC_OK);
+    uint8_t *stage_buf = aligned_alloc(4096, 1u << 20);
+    uint8_t *stack_buf = aligned_alloc(4096, Q1N1_PAYLOAD_STACK_BYTES);
+    assert(stage_buf && stack_buf);
+    struct sp11_cdc_launch_env lenv = {
+        .cdc = &cdc,
+        .stage_base = (uint64_t)(uintptr_t)stage_buf,
+        .stage_size = 1u << 20,
+        .sync_code = fake_sync_code,
+        .call = fake_payload_call,
+    };
+    sp11_cdc_launch_init(&lenv);
+    const struct sp11_cdc_launch_state *lst = sp11_cdc_launch_state();
+    assert(lst->magic == SP11_CDC_LAUNCH_STATE_MAGIC && lst->version == SP11_CDC_LAUNCH_VERSION);
+    assert(lst->size == sizeof(*lst) && lst->log_size == SP11_CDC_LOG_BYTES);
+    assert(lst->ops_puts && lst->ops_hex && lst->ops_load32 && lst->ops_counter);
+
+    struct q1n1_payload_args pargs;
+    memset(&pargs, 0, sizeof(pargs));
+    pargs.magic = Q1N1_PAYLOAD_ABI_MAGIC;
+    pargs.version = Q1N1_PAYLOAD_ABI_VERSION;
+    pargs.size = sizeof(pargs);
+    pargs.payload_base = lenv.stage_base;
+    pargs.payload_size = 4096;
+    pargs.stack_base = (uint64_t)(uintptr_t)stack_buf;
+    pargs.stack_size = Q1N1_PAYLOAD_STACK_BYTES;
+
+    /* Refusal cases: NULL, misaligned, unknown flag, bad magic/version/size, outside stage, small/overlapping stack. */
+    assert(sp11_cdc_launch_call(0, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs + 1, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0x80) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    pargs.magic = 0; assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    pargs.magic = Q1N1_PAYLOAD_ABI_MAGIC;
+    pargs.payload_base = lenv.stage_base + lenv.stage_size; /* outside stage */
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    pargs.payload_base = lenv.stage_base + 4; /* not page-aligned */
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    pargs.payload_base = lenv.stage_base;
+    pargs.stack_size = 4096; /* < SP11_CDC_MIN_STACK_BYTES */
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    pargs.stack_base = lenv.stage_base; pargs.stack_size = Q1N1_PAYLOAD_STACK_BYTES; /* overlaps payload */
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == Q1N1_PAYLOAD_RET_BAD_ARGS);
+    assert(lst->calls == 0);
+
+    /* Happy path: runs payload, syncs cache, captures sanitized log, refreshes watchdog. */
+    pargs.stack_base = (uint64_t)(uintptr_t)stack_buf;
+    pargs.stack_size = Q1N1_PAYLOAD_STACK_BYTES;
+    fake_payload_mode = 0;
+    ops_log_calls = 0;
+    cdc.seen_requests = 1;
+    cdc.last_req_ticks = fake_ticks - 500ULL * FAKE_HZ; /* 500s old before call */
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, 0) == 0x55aaULL);
+    assert(sync_called_base == pargs.payload_base && sync_called_bytes == pargs.payload_size);
+    assert(lst->stack_ok == 1 && lst->calls == 1 && lst->last_return == 0x55aaULL);
+    assert(lst->lines == 1 && lst->dropped == 0 && lst->loads == 1 && lst->faults == 0 && lst->refused == 3);
+    assert(ops_log_calls == 1);
+    assert(strcmp((const char *)(uintptr_t)lst->log_base, "HELLO SP11_ TEST=0X1A2B\n") == 0);
+    assert(!sp11_cdc_timed_out(&cdc) && sp11_cdc_remaining_s(&cdc) == SP11_CDC_IDLE_TIMEOUT_S);
+
+    /* Quiet FB + stack overflow detection + log overflow truncation. */
+    fake_payload_mode = 1;
+    ops_log_calls = 0;
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, SP11_CDC_LAUNCH_QUIET_FB | SP11_CDC_LAUNCH_APPEND_LOG) == 0);
+    assert(lst->stack_ok == 0 && ops_log_calls == 0);
+    assert(strcmp((const char *)(uintptr_t)lst->log_base, "HELLO SP11_ TEST=0X1A2B\nSMASHED\n") == 0);
+
+    fake_payload_mode = 2;
+    assert(sp11_cdc_launch_call((uintptr_t)&pargs, SP11_CDC_LAUNCH_QUIET_FB) == 0);
+    assert(lst->stack_ok == 1 && lst->dropped > 0 && lst->log_len < SP11_CDC_LOG_BYTES);
+    sp11_cdc_stop(&cdc);
+    free(stage_buf);
+    free(stack_buf);
     checks++;
 
     free(arena);

@@ -76,6 +76,11 @@
 #endif
 #include "sp11-cdc-proxy.h"
 static struct sp11_cdc sp11_cdc;
+static struct {
+    struct q1n1_bootinfo base;
+    uint64_t ext_magic, ext_version, launch_call, launch_state;
+} sp11_cdc_bootinfo;
+_Static_assert(sizeof(sp11_cdc_bootinfo) == 72 * 8, "sp11 cdc bootinfo ext layout");
 #endif
 
 static struct {
@@ -784,7 +789,11 @@ static void reset_now(void)
 
 uint64_t q1n1_platform_ticks(void) { return counter(); }
 uint64_t q1n1_platform_hz(void) { return hz; }
+#if Q1N1_SP11_CDC_PROXY
+uint64_t q1n1_platform_bootargs(void) { return (uintptr_t)&sp11_cdc_bootinfo; }
+#else
 uint64_t q1n1_platform_bootargs(void) { return (uintptr_t)&info; }
+#endif
 uint64_t q1n1_platform_base(void) { return info.image_base; }
 void q1n1_platform_reboot(void) { reset_now(); }
 
@@ -1759,9 +1768,9 @@ static void sp11_cdc_draw_status(void *ctx, const struct sp11_cdc *c)
     con_puts(" B wr="); con_dec(p->write_bytes);
     con_puts(" B exc="); con_dec(p->exceptions); con_puts("\n");
 
-    con_puts("bootinfo="); con_addr((uintptr_t)&info);
+    con_puts("bootinfo="); con_addr((uintptr_t)&sp11_cdc_bootinfo);
     con_puts(" heap="); con_addr(info.heap_base);
-    con_puts(" ("); con_dec(info.heap_size >> 20); con_puts(" MiB)");
+    con_puts(" stage="); con_addr(info.stage_base);
 }
 
 static void sp11_cdc_el2_main(void) __attribute__((noreturn));
@@ -1782,7 +1791,9 @@ static void sp11_cdc_el2_main(void)
     con_puts("), timer "); con_dec(hz); con_puts(" Hz\n");
     con_puts("dma 1 MiB @ "); con_addr(info.dma_base);
     con_puts(", heap "); con_dec(info.heap_size >> 20);
-    con_puts(" MiB @ "); con_addr(info.heap_base); con_puts("\n");
+    con_puts(" MiB @ "); con_addr(info.heap_base);
+    con_puts(", stage "); con_dec(info.stage_size >> 20);
+    con_puts(" MiB @ "); con_addr(info.stage_base); con_puts("\n");
     con_puts("target: usb_1_ss0 0x0a600000 qscratch 0x0a6f8800 smmu 0x15000000 SMR3\n");
 
     struct sp11_cdc_ops ops = {
@@ -1811,6 +1822,23 @@ static void sp11_cdc_el2_main(void)
     }
 
     info.usb_stats = (uintptr_t)&sp11_cdc.dev.stats;
+    /* NCM UDP call_service stays 0 on SP11 CDC-ACM (no xHCI/NCM side-port).
+     * Publish the EL2 payload launch service in the bootinfo extension instead. */
+    struct sp11_cdc_launch_env lenv = {
+        .cdc = &sp11_cdc,
+        .stage_base = info.stage_base,
+        .stage_size = info.stage_size,
+        .sync_code = sp11_cdc_payload_sync_code,
+        .call = sp11_cdc_payload_trampoline,
+    };
+    sp11_cdc_launch_init(&lenv);
+    sp11_cdc_bootinfo.base = info;
+    sp11_cdc_bootinfo.base.size = sizeof(sp11_cdc_bootinfo);
+    sp11_cdc_bootinfo.ext_magic = SP11_CDC_LAUNCH_EXT_MAGIC;
+    sp11_cdc_bootinfo.ext_version = SP11_CDC_LAUNCH_VERSION;
+    sp11_cdc_bootinfo.launch_call = (uintptr_t)sp11_cdc_launch_call;
+    sp11_cdc_bootinfo.launch_state = (uintptr_t)sp11_cdc_launch_state();
+
     proxy_io = &sp11_cdc.io;
     con_puts("SMMU S2CR3=0x10003 OK | qscratch hs="); con_hexn(sp11_cdc.saved_qs_hs, 8);
     con_puts(" ss="); con_hexn(sp11_cdc.saved_qs_ss, 8); con_puts("\n");
@@ -1820,7 +1848,7 @@ static void sp11_cdc_el2_main(void)
     if (status_row + 7 > con_rows()) status_row = con_rows() > 7 ? con_rows() - 7 : 0;
     sp11_cdc_draw_status(NULL, &sp11_cdc);
 
-    uint64_t exit_val = q1n1_proxy_run(&sp11_cdc.io, Q1N1_START_BOOT, 0, (uintptr_t)&info);
+    uint64_t exit_val = q1n1_proxy_run(&sp11_cdc.io, Q1N1_START_BOOT, 0, (uintptr_t)&sp11_cdc_bootinfo);
     con_at(status_row + 7, 0);
     con_puts(exit_val ? "SP11 CDC: P_EXIT received; stopping & PSCI SYSTEM_RESET\n"
                       : "SP11 CDC: watchdog timeout; stopping & PSCI SYSTEM_RESET\n");
@@ -2355,6 +2383,7 @@ static efi_status sp11_payload_flow(efi_handle handle, struct efi_system_table *
 #endif /* Q1N1_SP11_PAYLOAD */
 
 #if Q1N1_SP11_CDC_PROXY
+#define SP11_CDC_EFI_LOADER_CODE 1u
 static efi_status sp11_cdc_efi_flow(efi_handle handle, struct efi_system_table *st, struct efi_loaded_image *image)
 {
     rt = st->runtime_services;
@@ -2377,7 +2406,16 @@ static efi_status sp11_cdc_efi_flow(efi_handle handle, struct efi_system_table *
         firmware_out(st, "SP11 CDC REFUSED: could not allocate 4 MiB scratch heap.\n");
         return EFI_UNSUPPORTED;
     }
-    info.magic = Q1N1_BOOTINFO_MAGIC; info.version = 1; info.size = sizeof(info);
+    uint64_t stage = 0;
+    status = st->boot->allocate_pages(0, SP11_CDC_EFI_LOADER_CODE, SP11_CDC_STAGE_BYTES / 4096, &stage);
+    if (status || (stage & 0xfffu)) {
+        if (!status) st->boot->free_pages(stage, SP11_CDC_STAGE_BYTES / 4096);
+        st->boot->free_pages(heap, SP11_CDC_HEAP_BYTES / 4096);
+        st->boot->free_pages(dma, QDWC3_ARENA_SIZE / 4096);
+        firmware_out(st, "SP11 CDC REFUSED: could not allocate 4 MiB EFI_LOADER_CODE stage.\n");
+        return EFI_UNSUPPORTED;
+    }
+    info.magic = Q1N1_BOOTINFO_MAGIC; info.version = 1; info.size = sizeof(sp11_cdc_bootinfo);
     info.image_base = (uintptr_t)image->image_base; info.image_size = image->image_size;
     info.entry_el = before_el; info.timer_hz = hz;
     info.system_table = (uintptr_t)st; info.runtime_services = (uintptr_t)rt;
@@ -2386,16 +2424,19 @@ static efi_status sp11_cdc_efi_flow(efi_handle handle, struct efi_system_table *
     info.fb_height = fb.height; info.fb_stride = fb.stride; info.fb_format = fb.format;
     info.heap_base = heap; info.heap_size = SP11_CDC_HEAP_BYTES;
     info.dma_base = dma; info.dma_size = QDWC3_ARENA_SIZE;
+    info.stage_base = stage; info.stage_size = SP11_CDC_STAGE_BYTES;
     info.usb_dwc3 = SP11_CDC_DWC3_BASE; info.usb_qscratch = SP11_CDC_QSCRATCH_BASE;
     info.proxy_stats = (uintptr_t)&q1n1_proxy_stats; info.exception = (uintptr_t)&exception;
     info.mode = MODE_USB_PROXY;
     find_smbios(st);
     mode = MODE_USB_PROXY;
     uart.enabled = 0;
-    firmware_out(st, "SP11 CDC: DMA + 4 MiB heap allocated; leaving firmware for EL2 USB proxy.\n");
+    firmware_out(st, "SP11 CDC: DMA + 4 MiB heap + 4 MiB code stage allocated; leaving firmware for EL2 USB proxy.\n");
     status = leave_firmware(handle, st, "Leaving firmware for SP11 CDC EL2 proxy.\n");
+    st->boot->free_pages(stage, SP11_CDC_STAGE_BYTES / 4096);
     st->boot->free_pages(heap, SP11_CDC_HEAP_BYTES / 4096);
     st->boot->free_pages(dma, QDWC3_ARENA_SIZE / 4096);
+    info.stage_base = info.stage_size = 0;
     mode = MODE_FOOTHOLD;
     return status;
 }

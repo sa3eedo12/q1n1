@@ -350,4 +350,190 @@ const char *sp11_cdc_link_state_name(uint32_t link_state)
     }
 }
 
+/* ---- EL2 payload launch service (struct q1n1_payload_args ABI v1) ---- */
+
+#define CDC_ADDR_LIMIT (UINT64_C(1) << 48)
+#define CDC_GUARD_WORDS 2u
+#define CDC_GUARD_PATTERN UINT64_C(0x5afe5afe5afe5afe)
+
+static struct sp11_cdc_launch_env launch_env;
+static struct sp11_cdc_launch_state launch_state;
+static char launch_log[SP11_CDC_LOG_BYTES];
+static uint64_t launch_stack_base, launch_stack_size, launch_flags;
+
+static int cdc_in_font(char c)
+{
+    return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == ' ' || c == ':' || c == '-' || c == '.' ||
+           c == '/' || c == '=' || c == '?' || c == '(' || c == ')' || c == '_';
+}
+
+static void cdc_op_puts(const char *line)
+{
+    char text[Q1N1_PAYLOAD_LINE_MAX + 1];
+    unsigned n = 0;
+    if (!line) return;
+    while (line[n] && n < Q1N1_PAYLOAD_LINE_MAX) {
+        char c = line[n];
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        text[n++] = cdc_in_font(c) ? c : '_';
+    }
+    text[n] = 0;
+    /* Reserve 2 bytes for trailing '\n' and NUL terminator. */
+    if (launch_state.log_len + n + 2 <= SP11_CDC_LOG_BYTES) {
+        for (unsigned i = 0; i < n; i++) launch_log[launch_state.log_len++] = text[i];
+        launch_log[launch_state.log_len++] = '\n';
+        launch_log[launch_state.log_len] = 0;
+        launch_state.lines++;
+    } else {
+        launch_state.dropped++;
+    }
+    if (!(launch_flags & SP11_CDC_LAUNCH_QUIET_FB) && launch_env.cdc && launch_env.cdc->ops.log)
+        launch_env.cdc->ops.log(launch_env.cdc->ops.ctx, text);
+}
+
+static uint32_t cdc_op_hex(char *dst, uint32_t cap, uint64_t value)
+{
+    char digits[16];
+    unsigned n = 0;
+    uint32_t len = 0;
+    do { digits[n++] = "0123456789ABCDEF"[value & 15u]; value >>= 4; } while (value);
+    if (!cap) return 0;
+    if (len + 1 < cap) dst[len++] = '0';
+    if (len + 1 < cap) dst[len++] = 'X';
+    while (n && len + 1 < cap) dst[len++] = digits[--n];
+    dst[len] = 0;
+    return len;
+}
+
+static int32_t cdc_op_load32(uint64_t addr, uint32_t *out)
+{
+    uint64_t where = (uint64_t)(uintptr_t)out;
+    if (!out) { launch_state.refused++; return Q1N1_PAYLOAD_LOAD_E_PARAM; }
+    if ((addr & 3u) || (where & 3u)) { launch_state.refused++; return Q1N1_PAYLOAD_LOAD_E_ALIGN; }
+#if !defined(Q1N1_CDC_HOST_TEST)
+    if (addr > CDC_ADDR_LIMIT - 4u) { launch_state.refused++; return Q1N1_PAYLOAD_LOAD_E_RANGE; }
+#else
+    if (addr > UINT64_MAX - 4u) { launch_state.refused++; return Q1N1_PAYLOAD_LOAD_E_RANGE; }
+#endif
+    if (launch_stack_size < 4u || where < launch_stack_base || where - launch_stack_base > launch_stack_size - 4u) {
+        launch_state.refused++;
+        return Q1N1_PAYLOAD_LOAD_E_OUT;
+    }
+    if (launch_state.loads >= Q1N1_PAYLOAD_LOADS_MAX) {
+        launch_state.refused++;
+        return Q1N1_PAYLOAD_LOAD_E_BUDGET;
+    }
+    launch_state.loads++;
+    uint32_t val = 0;
+    if (!launch_env.cdc || !launch_env.cdc->ops.rd32 ||
+        launch_env.cdc->ops.rd32(launch_env.cdc->ops.ctx, addr, &val)) {
+        launch_state.faults++;
+        return Q1N1_PAYLOAD_LOAD_E_FAULT;
+    }
+    *out = val;
+    return Q1N1_PAYLOAD_LOAD_OK;
+}
+
+static uint64_t cdc_op_counter(void)
+{
+    if (!launch_env.cdc || !launch_env.cdc->ops.now_ticks) return 0;
+    return launch_env.cdc->ops.now_ticks(launch_env.cdc->ops.ctx);
+}
+
+void sp11_cdc_launch_init(const struct sp11_cdc_launch_env *env)
+{
+    for (size_t i = 0; i < sizeof(launch_env); i++) ((uint8_t *)&launch_env)[i] = 0;
+    for (size_t i = 0; i < sizeof(launch_state); i++) ((uint8_t *)&launch_state)[i] = 0;
+    launch_log[0] = 0;
+    if (env) launch_env = *env;
+    launch_state.magic = SP11_CDC_LAUNCH_STATE_MAGIC;
+    launch_state.version = SP11_CDC_LAUNCH_VERSION;
+    launch_state.size = sizeof(launch_state);
+    launch_state.log_base = (uint64_t)(uintptr_t)launch_log;
+    launch_state.log_size = SP11_CDC_LOG_BYTES;
+    launch_state.ops_puts = (uint64_t)(uintptr_t)cdc_op_puts;
+    launch_state.ops_hex = (uint64_t)(uintptr_t)cdc_op_hex;
+    launch_state.ops_load32 = (uint64_t)(uintptr_t)cdc_op_load32;
+    launch_state.ops_counter = (uint64_t)(uintptr_t)cdc_op_counter;
+}
+
+const struct sp11_cdc_launch_state *sp11_cdc_launch_state(void)
+{
+    return &launch_state;
+}
+
+static int cdc_ranges_overlap(uint64_t a, uint64_t an, uint64_t b, uint64_t bn)
+{
+    if (an > UINT64_MAX - a || bn > UINT64_MAX - b) return 1;
+    return an && bn && a < b + bn && b < a + an;
+}
+
+uint64_t sp11_cdc_launch_call(uint64_t args_pa, uint64_t flags)
+{
+    if (!launch_env.cdc || !launch_env.call || !launch_env.stage_base || !launch_env.stage_size)
+        return Q1N1_PAYLOAD_RET_BAD_ARGS;
+    if (!args_pa || (args_pa & 7u)) return Q1N1_PAYLOAD_RET_BAD_ARGS;
+#if !defined(Q1N1_CDC_HOST_TEST)
+    if (args_pa > CDC_ADDR_LIMIT - sizeof(struct q1n1_payload_args)) return Q1N1_PAYLOAD_RET_BAD_ARGS;
+#endif
+    if (flags & ~(uint64_t)(SP11_CDC_LAUNCH_QUIET_FB | SP11_CDC_LAUNCH_APPEND_LOG))
+        return Q1N1_PAYLOAD_RET_BAD_ARGS;
+
+    struct q1n1_payload_args *args = (struct q1n1_payload_args *)(uintptr_t)args_pa;
+    if (args->magic != Q1N1_PAYLOAD_ABI_MAGIC || args->version != Q1N1_PAYLOAD_ABI_VERSION ||
+        args->size != sizeof(struct q1n1_payload_args))
+        return Q1N1_PAYLOAD_RET_BAD_ARGS;
+
+    /* Payload entry must be page-aligned and wholly inside the declared EFI_LOADER_CODE stage. */
+    uint64_t pbase = args->payload_base, psize = args->payload_size;
+    if (!pbase || (pbase & 0xfffu) || !psize || psize > UINT64_MAX - pbase ||
+        pbase < launch_env.stage_base || pbase - launch_env.stage_base > launch_env.stage_size ||
+        psize > launch_env.stage_size - (pbase - launch_env.stage_base))
+        return Q1N1_PAYLOAD_RET_BAD_ARGS;
+
+    uint64_t sbase = args->stack_base, ssize = args->stack_size;
+    if (!sbase || (sbase & 15u) || ssize < SP11_CDC_MIN_STACK_BYTES || ssize > UINT64_MAX - sbase)
+        return Q1N1_PAYLOAD_RET_BAD_ARGS;
+#if !defined(Q1N1_CDC_HOST_TEST)
+    if (sbase + ssize > CDC_ADDR_LIMIT) return Q1N1_PAYLOAD_RET_BAD_ARGS;
+#endif
+    if (cdc_ranges_overlap(pbase, psize, sbase, ssize)) return Q1N1_PAYLOAD_RET_BAD_ARGS;
+
+    /* Bind the target-side ops table and reset per-call telemetry. */
+    args->ops.puts = cdc_op_puts;
+    args->ops.hex = cdc_op_hex;
+    args->ops.load32 = cdc_op_load32;
+    args->ops.counter = cdc_op_counter;
+
+    if (!(flags & SP11_CDC_LAUNCH_APPEND_LOG)) {
+        launch_state.log_len = 0;
+        launch_log[0] = 0;
+    }
+    launch_state.lines = launch_state.dropped = 0;
+    launch_state.loads = launch_state.faults = launch_state.refused = 0;
+    launch_state.stack_ok = 0;
+    launch_state.last_entry = pbase;
+    launch_stack_base = sbase;
+    launch_stack_size = ssize;
+    launch_flags = flags;
+
+    volatile uint64_t *guard = (volatile uint64_t *)(uintptr_t)sbase;
+    for (unsigned i = 0; i < CDC_GUARD_WORDS; i++) guard[i] = CDC_GUARD_PATTERN;
+    if (launch_env.sync_code) launch_env.sync_code(pbase, psize);
+
+    uint64_t ret = launch_env.call(pbase, args, sbase + ssize);
+
+    uint64_t intact = 1;
+    for (unsigned i = 0; i < CDC_GUARD_WORDS; i++) intact &= (guard[i] == CDC_GUARD_PATTERN);
+    launch_state.stack_ok = intact;
+    launch_state.last_return = ret;
+    launch_state.calls++;
+    launch_stack_base = launch_stack_size = 0;
+
+    /* Refresh idle watchdog so a long monitor run (e.g. 110 s box) does not expire immediately on return. */
+    if (launch_env.cdc->ops.now_ticks)
+        launch_env.cdc->last_req_ticks = launch_env.cdc->ops.now_ticks(launch_env.cdc->ops.ctx);
+    return ret;
+}
+
 #endif /* Q1N1_SP11_CDC_PROXY */

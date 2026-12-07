@@ -636,14 +636,20 @@ all: $(OUT)/q1n1-payload.efi $(PAYLOAD_BINS)
 endif
 
 ifeq ($(CDC_PROXY),1)
-CDC_HEADERS := platform/uefi/sp11-cdc-proxy.h platform/uefi/qcom-dwc3.h platform/uefi/q1n1-proxy.h
-CDC_IMAGE_OBJS := $(filter-out $(OUT)/qcom-dwc3.obj,$(Q1N1_IMAGE_OBJS)) $(OUT)/qcom-dwc3-cdc.obj $(OUT)/sp11-cdc-proxy.obj
+CDC_HEADERS := platform/uefi/sp11-cdc-proxy.h platform/uefi/qcom-dwc3.h platform/uefi/q1n1-proxy.h \
+    platform/uefi/sp11-payload-abi.h
+CDC_IMAGE_OBJS := $(filter-out $(OUT)/qcom-dwc3.obj,$(Q1N1_IMAGE_OBJS)) $(OUT)/qcom-dwc3-cdc.obj \
+    $(OUT)/sp11-cdc-proxy.obj $(OUT)/sp11-cdc-call.obj
 
 $(OUT)/qcom-dwc3-cdc.obj: platform/uefi/qcom-dwc3.c platform/uefi/qcom-dwc3.h
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
 
 $(OUT)/sp11-cdc-proxy.obj: platform/uefi/sp11-cdc-proxy.c $(CDC_HEADERS)
+	@mkdir -p $(OUT)
+	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
+
+$(OUT)/sp11-cdc-call.obj: platform/uefi/sp11-cdc-call.S
 	@mkdir -p $(OUT)
 	$(CC) $(CFLAGS) -DQ1N1_SP11_CDC_PROXY=1 -c $< -o $@
 
