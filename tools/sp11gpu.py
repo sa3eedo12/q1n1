@@ -195,6 +195,7 @@ CB_SCTLR_VAL = 0x00000167
 CB_CBAR_VAL = 0x0001F300                     # S1 translate, weakest bypass attrs (BPSHCFG NSH, MEMATTR WB)
 CB_CBA2R_VA64 = 0x00000001
 CB_TCR_T0SZ32 = 0x00802020
+CB_TCR_T0SZ30 = 0x0080201E                     # 34-bit GPU VA [0, 16 GiB) for ADRENO_VA_WIDE=1
 CB_TCR2_VAL = 0x00038072
 CB_MAIR0_VAL = 0xF404FF44                    # idx0=0x44 (NC), idx1=0xFF (WB)
 CB_FSR_FAULT_MASK = 0xC00001FE
@@ -329,6 +330,7 @@ ARENA_OFF = {
     'cp_sqe':     (0x060000, 0x020000),      # 128 KiB SQE firmware (77,328 B used)
     'cp_rb':      (0x080000, 0x008000),      # 32 KiB ring buffer (BUFSZ=12 -> 0x20C)
     'cp_memptrs': (0x088000, 0x001000),      # 4 KiB shadow RPTR (+0x0) + fences (+0x100, +0x104)
+    'state':      (0x089000, 0x001000),      # 4 KiB QA1A16S3 host record for opt-in SNAP_GPU_DVFS
     'snap_smmu':  (0x090000, 0x104000),      # 1040 KiB monitor SMMU pool (>= 1028 KiB adreno.POOL_BYTES)
     'copy_src':   (0x1A0000, 0x100000),      # 1 MiB CP_MEMCPY source buffer
     'copy_dst':   (0x2A0000, 0x100000),      # 1 MiB CP_MEMCPY destination buffer
@@ -350,11 +352,23 @@ CP_COPY_SRC_VA = 0x00400000
 CP_COPY_DST_VA = 0x00500000
 CP_RB_CNTL_32K = 0x0000020C                  # BUFSZ=12 (2^(12+1) = 8192 dwords = 32 KiB), NO_UPDATE=0
 
-# X1E80100 lowest OPP (Boot 41 E4 verified: 300 MHz GPU, 220 MHz GMU)
+# X1E80100 GPU OPPs (upstream Linux arch/arm64/boot/dts/qcom/x1e80100.dtsi, pre-ACD):
+#   OPP 1 (default): 300 MHz LOW_SVS (valid all speed bins 0x1f)
+#   OPP 2:           390 MHz LOW_SVS (valid all speed bins 0x1f)
+#   OPP 3:           550 MHz SVS (valid all speed bins 0x1f)
+#   OPP 4:           687 MHz SVS_L1 (valid speed_bin 0..3 / 0x0f)
+#   OPP 5..8:        744..1000 MHz SVS_L2..TURBO (valid speed_bin 0..3 / 0x0f; requires --gpu-dvfs)
+#   OPP 9:           1100 MHz TURBO_L1 (valid speed_bin 0..2 / 0x07; requires --gpu-dvfs)
 X1E_GPU_OPPS = (
-    (300_000_000, 64, 1525000),              # (freq_hz, rpmh_level=LOW_SVS, bw_kBps)
-    (440_000_000, 128, 3072000),
-    (550_000_000, 192, 4608000),
+    (300_000_000, 64, 2136719),              # OPP 1: 300 MHz (LOW_SVS, Boot 41 verified)
+    (390_000_000, 64, 3000000),              # OPP 2: 390 MHz (LOW_SVS)
+    (550_000_000, 128, 6074219),             # OPP 3: 550 MHz (SVS)
+    (687_000_000, 192, 8171875),             # OPP 4: 687 MHz (SVS_L1)
+    (744_000_000, 224, 10687500),            # OPP 5: 744 MHz (SVS_L2)
+    (800_000_000, 256, 12449219),            # OPP 6: 800 MHz (NOM)
+    (925_000_000, 320, 14398438),            # OPP 7: 925 MHz (NOM_L1)
+    (1_000_000_000, 384, 14398438),          # OPP 8: 1000 MHz (TURBO)
+    (1_100_000_000, 416, 14398438),          # OPP 9: 1100 MHz (TURBO_L1)
 )
 X1E_GMU_OPPS = (
     (220_000_000, 64),
@@ -498,7 +512,7 @@ def build_bw_table_a7xx(cmd_db: dict, seq: int = 2, max_opps: int = 1) -> list[i
     cn0 = cmd_db.get('CN0', {'addr': 0})['addr']
     sh0_u, sh0_w, _ = struct.unpack_from('<IHB', bytes.fromhex(cmd_db['SH0']['aux_hex']))
     mc0_u, mc0_w, _ = struct.unpack_from('<IHB', bytes.fromhex(cmd_db['MC0']['aux_hex']))
-    bws = [0] + [bw for _hz, _lvl, bw in X1E_GPU_OPPS[:max_opps]]
+    bws = [0] + sorted({bw for _hz, _lvl, bw in X1E_GPU_OPPS[:max_opps]})
     addrs = [sh0, mc0, acv]
     rows = []
     for bw in bws:
@@ -817,7 +831,8 @@ def _smmu_tlbi(s: SP11Session, cb: int) -> None:
     s.poll32(base + SMMU_CB_TLBSTATUS, 1, 0)
 
 
-def _smmu_program_cb(s: SP11Session, cb: int, ttbr0: int, smrs: list[tuple[int, int]]) -> None:
+def _smmu_program_cb(s: SP11Session, cb: int, ttbr0: int, smrs: list[tuple[int, int]],
+                     tcr: int = CB_TCR_T0SZ32) -> None:
     for smr_idx, _sid in smrs:
         if smr_idx == SMMU_RESERVED_SMR or not (0 <= smr_idx < SMMU_NUMSMRG):
             raise Refused(f'SMR[{smr_idx}] is reserved or out of range')
@@ -826,7 +841,7 @@ def _smmu_program_cb(s: SP11Session, cb: int, ttbr0: int, smrs: list[tuple[int, 
     s.wr32(SMMU_CBA2R_BASE + 4 * cb, CB_CBA2R_VA64)
     s.wr32(SMMU_CBAR_BASE + 4 * cb, CB_CBAR_VAL)
     s.wr32(base + SMMU_CB_TCR2, CB_TCR2_VAL)
-    s.wr32(base + SMMU_CB_TCR, CB_TCR_T0SZ32)
+    s.wr32(base + SMMU_CB_TCR, tcr)
     s.wr32(base + SMMU_CB_TTBR0, ttbr0 & 0xFFFFFFFF)
     s.wr32(base + SMMU_CB_TTBR0_HI, (ttbr0 >> 32) & 0xFFFFFFFF)
     s.wr32(base + SMMU_CB_TTBR1, 0)
@@ -910,7 +925,8 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
         arena_base = int(str(args.arena), 0)
         if arena_base & 0xFFFFF:
             raise Refused(f'--arena {arena_base:#x} must be 1 MiB aligned')
-        arena_size = ARENA_ADOPT_SIZE
+        # ADRENO_VA_WIDE + SNAP_ADRENO_COHERENT self-test uses scratch at arena+0x1400000..0x1a03000 (32 MiB arena).
+        arena_size = (32 << 20) if getattr(args, 'va_wide', False) else ARENA_ADOPT_SIZE
         pool_off, pool_size = ARENA_ADOPT_POOL
     else:
         arena_base = info['heap_base']
@@ -934,15 +950,33 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
         cmd_db_raw = b''.join(s.readmem(CMD_DB_PA + off, min(0x1000, CMD_DB_SIZE - off)) for off in range(0, CMD_DB_SIZE, 0x1000))
         cmd_db_cache.write_bytes(cmd_db_raw)
     cmd_db = parse_cmd_db(cmd_db_raw)
-    # Pre-build and validate all HFI payloads before mutating any hardware register
-    # so a malformed cmd-db never leaves GMU running without HFI start.
-    hfi_msgs = (
-        build_perf_table_a7xx(cmd_db, seq=1),
-        build_bw_table_a7xx(cmd_db, seq=2),
+    gpu_opp = int(getattr(args, 'gpu_opp', 1) or 1)
+    if not (1 <= gpu_opp <= len(X1E_GPU_OPPS)):
+        raise Refused(f'--gpu-opp {gpu_opp} out of safe range 1..{len(X1E_GPU_OPPS)}')
+    gpu_dvfs = bool(getattr(args, 'gpu_dvfs', False))
+    if gpu_opp > 4 and not gpu_dvfs:
+        raise Refused(f'--gpu-opp {gpu_opp} (>687 MHz) requires --gpu-dvfs dynamic thermal scaling')
+    qf_pre = s.rd32(QFPROM_SPEED_BIN_PA)
+    _, sb_pre = decode_speed_bin(qf_pre)
+    if gpu_opp > 8 and sb_pre > 2:
+        raise Refused(f'--gpu-opp {gpu_opp} (1100 MHz) refused for speed_bin={sb_pre} (requires <= 2)')
+    if gpu_opp > 4 and sb_pre > 3:
+        raise Refused(f'--gpu-opp {gpu_opp} refused for speed_bin={sb_pre} (requires <= 3)')
+    # Always send initial OPP 1 (300 MHz) vote first so cold GMU boot initializes GX cleanly.
+    # With --gpu-dvfs, leave GMU at OPP 1 (with the full 1..gpu_opp perf/bw table loaded) and
+    # publish the QA1A16S3 host record so EL2 SNAP_GPU_DVFS governs 300..687 MHz dynamically.
+    hfi_msgs = [
+        build_perf_table_a7xx(cmd_db, seq=1, max_opps=gpu_opp),
+        build_bw_table_a7xx(cmd_db, seq=2, max_opps=gpu_opp),
         build_core_fw_start(seq=3),
         build_hfi_start(seq=4),
         build_gx_bw_perf_vote(seq=5, perf_idx=1, bw_idx=1),
-    )
+    ]
+    last_hfi_seq = 5
+    if gpu_opp > 1 and not gpu_dvfs:
+        hfi_msgs.append(build_gx_bw_perf_vote(seq=6, perf_idx=gpu_opp, bw_idx=gpu_opp))
+        last_hfi_seq = 6
+    hfi_msgs = tuple(hfi_msgs)
     qf = s.rd32(QFPROM_SPEED_BIN_PA)
     _, speed_bin = decode_speed_bin(qf)
 
@@ -1049,6 +1083,21 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     for msg in hfi_msgs:
         hfi_acks.append([hx(w) for w in _hfi_send(s, hfi_pa, msg)])
 
+    # Publish QA1A16S3 host record at arena+0x089000 (word0=magic, word2=arena, word5=boot_token,
+    # word6=hfi_token, word7=hfi_seq, word21=hfi_opps) when --gpu-dvfs is enabled; zero otherwise
+    # so non-DVFS boots fail closed if paired with a SNAP_GPU_DVFS monitor by mistake.
+    state_pa = arena_base + ARENA_OFF['state'][0]
+    host_rec = bytearray(256)
+    if gpu_dvfs:
+        struct.pack_into('<Q', host_rec, 0 * 8, 0x3353363141314151)  # "QA1A16S3"
+        struct.pack_into('<Q', host_rec, 2 * 8, arena_base)
+        struct.pack_into('<Q', host_rec, 5 * 8, 1)                   # boot_token
+        struct.pack_into('<Q', host_rec, 6 * 8, 1)                   # hfi_token
+        struct.pack_into('<Q', host_rec, 7 * 8, last_hfi_seq)        # hfi_seq
+        struct.pack_into('<Q', host_rec, 21 * 8, gpu_opp)            # hfi_opps
+    s.writemem(state_pa, bytes(host_rec))
+    s.dc_cvac(state_pa, len(host_rec))
+
     # E5: OOB_GPU_SET -> GX ON
     s.wr32(GMU_HOST2GMU_INTR_SET, OOB_GPU_SET_REQ)
     s.poll32(GMU_GMU2HOST_INTR_INFO, OOB_GPU_SET_ACK, OOB_GPU_SET_ACK, timeout_s=1.0)
@@ -1060,7 +1109,8 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
     cb0_img = cb0_pt.image()
     s.writemem(arena_base + ARENA_OFF['cb0_tables'][0], cb0_img)
     s.dc_cvac(arena_base + ARENA_OFF['cb0_tables'][0], len(cb0_img))
-    _smmu_program_cb(s, GPU_CB, cb0_pt.root, [(GPU_SMR_0, GPU_SID_0), (GPU_SMR_1, GPU_SID_1)])
+    cb0_tcr = CB_TCR_T0SZ30 if getattr(args, 'va_wide', False) else CB_TCR_T0SZ32
+    _smmu_program_cb(s, GPU_CB, cb0_pt.root, [(GPU_SMR_0, GPU_SID_0), (GPU_SMR_1, GPU_SID_1)], tcr=cb0_tcr)
 
     sqe_pa = arena_base + ARENA_OFF['cp_sqe'][0]
     rb_pa = arena_base + ARENA_OFF['cp_rb'][0]
@@ -1133,7 +1183,7 @@ def cmd_up(s: SP11Session, out: dict, args) -> dict:
             'schema': ADOPT_SCHEMA, 'ready': True, 'chip_id': CHIP_ID,
             'stage_generation': info['stage_generation'], 'gicd': info.get('gic_distributor') or 0x17000000,
             'arena': {'base': arena_base, 'size': arena_size},
-            'cb0': {'ttbr0': cb0_pt.root, 'tcr': CB_TCR_T0SZ32, 'sctlr': CB_SCTLR_VAL},
+            'cb0': {'ttbr0': cb0_pt.root, 'tcr': cb0_tcr, 'sctlr': CB_SCTLR_VAL},
             'ring': {'pa': rb_pa, 'va': CP_RB_VA, 'dwords': rb_dwords, 'wptr': wptr},
             'memptrs': {'pa': memptrs_pa, 'va': CP_MEMPTRS_VA},
             'fence': {'pa': memptrs_pa + MONITOR_FENCE_OFF, 'va': CP_MEMPTRS_VA + MONITOR_FENCE_OFF},
@@ -1220,9 +1270,19 @@ def cmd_quiesce(s: SP11Session, out: dict, args) -> dict:
             steps.append('oob_cleared')
         # 3. HFI PREPARE_SLUMBER while GMU/HFI is still up (NEVER write GBIF_HALT=1 before this!)
         if (s.rd32(GMU_CM3_SYSRESET) & 1) == 0 and (s.rd32(GMU_HFI_CTRL_STATUS) & 1):
-            ack = _hfi_send(s, hfi_pa, build_prepare_slumber(seq=6))
-            out['slumber_ack'] = [hx(w) for w in ack]
-            steps.append('prepare_slumber')
+            slumber_seq = 6
+            state_pa = arena_base + ARENA_OFF['state'][0]
+            s.dc_civac(state_pa, 256)
+            rec = s.readmem(state_pa, 64)
+            if len(rec) >= 64 and struct.unpack_from('<Q', rec, 0)[0] == 0x3353363141314151:
+                slumber_seq = (struct.unpack_from('<Q', rec, 7 * 8)[0] + 1) % 0xFFF
+            try:
+                ack = _hfi_send(s, hfi_pa, build_prepare_slumber(seq=slumber_seq))
+                out['slumber_ack'] = [hx(w) for w in ack]
+                steps.append('prepare_slumber')
+            except PollTimeout as exc:
+                out['slumber_timeout'] = str(exc)
+                steps.append('prepare_slumber_timeout')
         # 4. GMU halt + TCM_RET clear + RSCC TCS idle check
         s.wr32(GMU_CM3_SYSRESET, 1)
         s.wr32(CX_MISC_TCM_RET_CNTL, 0)
